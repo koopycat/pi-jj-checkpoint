@@ -41,15 +41,7 @@ export default function (pi: ExtensionAPI) {
 	async function captureCheckpoint(): Promise<void> {
 		if (!currentEntryId || !isJjRepo) return;
 
-		const { stdout } = await pi.exec("jj", [
-			"op",
-			"log",
-			"--limit",
-			"1",
-			"--no-graph",
-			"--template",
-			"id",
-		]);
+		const { stdout } = await pi.exec("jj", ["op", "log", "--limit", "1", "--no-graph", "--template", "id"]);
 		const opId = stdout.trim();
 		if (opId) {
 			checkpoints.set(currentEntryId, opId);
@@ -71,10 +63,7 @@ export default function (pi: ExtensionAPI) {
 				await pi.exec("jj", ["op", "restore", opId]);
 				ctx.ui.notify("Repo restored to checkpoint", "info");
 			} catch (err: any) {
-				ctx.ui.notify(
-					`Failed to restore: ${err?.message ?? String(err)}`,
-					"error",
-				);
+				ctx.ui.notify(`Failed to restore: ${err?.message ?? String(err)}`, "error");
 			}
 		}
 	}
@@ -87,12 +76,12 @@ export default function (pi: ExtensionAPI) {
 			if (entry.type !== "custom") continue;
 			if (entry.customType === CUSTOM_TYPE) {
 				const data = entry.data as CheckpointData;
-				if (data?.entryId && data?.opId) {
+				if (data.entryId && data.opId) {
 					checkpoints.set(data.entryId, data.opId);
 				}
 			} else if (entry.customType === FEATURE_TYPE) {
 				const data = entry.data as FeatureData;
-				if (data?.name) activeFeature = data.name;
+				if (data.name) activeFeature = data.name;
 			}
 		}
 	});
@@ -125,14 +114,7 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		// Get current description
-		const { stdout: descOut } = await pi.exec("jj", [
-			"log",
-			"-r",
-			"@",
-			"--no-graph",
-			"-T",
-			"description",
-		]);
+		const { stdout: descOut } = await pi.exec("jj", ["log", "-r", "@", "--no-graph", "-T", "description"]);
 		const currentDesc = descOut.trim();
 
 		// Build appended description
@@ -143,9 +125,7 @@ export default function (pi: ExtensionAPI) {
 		if (descLines.includes(turnLine)) return;
 
 		const newDesc =
-			currentDesc && currentDesc !== "(no description set)"
-				? `${currentDesc}\n\n${turnLine}`
-				: turnLine;
+			currentDesc && currentDesc !== "(no description set)" ? `${currentDesc}\n\n${turnLine}` : turnLine;
 
 		// Describe (append mode) — ignore failure (e.g., immutable commit)
 		try {
@@ -168,10 +148,7 @@ export default function (pi: ExtensionAPI) {
 				await pi.exec("jj", ["new"]);
 				ctx.ui.notify("Created new change", "success");
 			} catch (err: any) {
-				ctx.ui.notify(
-					`jj new failed: ${err?.message ?? String(err)}`,
-					"error",
-				);
+				ctx.ui.notify(`jj new failed: ${err?.message ?? String(err)}`, "error");
 			}
 		},
 	});
@@ -202,10 +179,7 @@ export default function (pi: ExtensionAPI) {
 				pi.appendEntry(FEATURE_TYPE, { name });
 				ctx.ui.notify(`Started feature: ${name}`, "success");
 			} catch (err: any) {
-				ctx.ui.notify(
-					`Failed: ${err?.message ?? String(err)}`,
-					"error",
-				);
+				ctx.ui.notify(`Failed: ${err?.message ?? String(err)}`, "error");
 			}
 		},
 	});
@@ -219,20 +193,13 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			if (!activeFeature) {
-				ctx.ui.notify(
-					"No active feature. Start one with /jj-start <name>",
-					"error",
-				);
+				ctx.ui.notify("No active feature. Start one with /jj-start <name>", "error");
 				return;
 			}
 
 			try {
 				// Show the feature stack
-				const { stdout: logOut } = await pi.exec("jj", [
-					"log",
-					"-r",
-					`${activeFeature}::@`,
-				]);
+				const { stdout: logOut } = await pi.exec("jj", ["log", "-r", `${activeFeature}::@`]);
 				ctx.ui.notify(`Feature stack:\n${logOut}`, "info");
 
 				// Count changes in the feature range
@@ -242,21 +209,15 @@ export default function (pi: ExtensionAPI) {
 					`${activeFeature}::@`,
 					"--no-graph",
 					"-T",
-					"change_id ++ \"\\n\"",
+					'change_id ++ "\\n"',
 				]);
-				const changeCount = countOut
-					.trim()
-					.split("\n")
-					.filter(Boolean).length;
+				const changeCount = countOut.trim().split("\n").filter(Boolean).length;
 				const squashesNeeded = Math.max(0, changeCount - 1);
 
 				if (squashesNeeded === 0) {
 					ctx.ui.notify("Only one change — no squashing needed.", "info");
 				} else {
-					const ok = await ctx.ui.confirm(
-						"Squash changes?",
-						`Combine ${changeCount} changes into one?`,
-					);
+					const ok = await ctx.ui.confirm("Squash changes?", `Combine ${changeCount} changes into one?`);
 					if (!ok) return;
 
 					// Squash down: move @ into @-, then abandon the empty shell
@@ -271,14 +232,7 @@ export default function (pi: ExtensionAPI) {
 				}
 
 				// Prompt for clean description
-				const { stdout: descOut } = await pi.exec("jj", [
-					"log",
-					"-r",
-					"@",
-					"--no-graph",
-					"-T",
-					"description",
-				]);
+				const { stdout: descOut } = await pi.exec("jj", ["log", "-r", "@", "--no-graph", "-T", "description"]);
 				const rawDesc = descOut.trim();
 
 				const cleanDesc = await ctx.ui.input(
@@ -297,10 +251,7 @@ export default function (pi: ExtensionAPI) {
 				// Fresh empty change for the next feature
 				await pi.exec("jj", ["new"]);
 			} catch (err: any) {
-				ctx.ui.notify(
-					`Failed: ${err?.message ?? String(err)}`,
-					"error",
-				);
+				ctx.ui.notify(`Failed: ${err?.message ?? String(err)}`, "error");
 			}
 		},
 	});
