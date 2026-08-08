@@ -102,9 +102,6 @@ export default function (pi: ExtensionAPI) {
 		if (!isJjRepo || !currentEntryId) return;
 
 		// Skip if no tools ran this turn
-		if (!event.toolResults || event.toolResults.length === 0) return;
-
-		// Check if there are actual working-copy changes
 		try {
 			const { stdout: diffOut } = await pi.exec("jj", ["diff", "--stat"]);
 			const hasChanges = diffOut.trim().length > 0;
