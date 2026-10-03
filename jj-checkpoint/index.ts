@@ -143,7 +143,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			try {
 				await pi.exec("jj", ["new"]);
-				ctx.ui.notify("Created new change", "success");
+				ctx.ui.notify("Created new change", "info");
 			} catch (err: any) {
 				ctx.ui.notify(`jj new failed: ${err?.message ?? String(err)}`, "error");
 			}
@@ -174,7 +174,7 @@ export default function (pi: ExtensionAPI) {
 				await pi.exec("jj", ["bookmark", "create", name]);
 				activeFeature = name;
 				pi.appendEntry(FEATURE_TYPE, { name });
-				ctx.ui.notify(`Started feature: ${name}`, "success");
+				ctx.ui.notify(`Started feature: ${name}`, "info");
 			} catch (err: any) {
 				ctx.ui.notify(`Failed: ${err?.message ?? String(err)}`, "error");
 			}
@@ -243,7 +243,7 @@ export default function (pi: ExtensionAPI) {
 				// Clean up bookmark
 				await pi.exec("jj", ["bookmark", "delete", activeFeature]);
 				activeFeature = undefined;
-				ctx.ui.notify("Feature complete! Starting fresh change.", "success");
+				ctx.ui.notify("Feature complete! Starting fresh change.", "info");
 
 				// Fresh empty change for the next feature
 				await pi.exec("jj", ["new"]);
