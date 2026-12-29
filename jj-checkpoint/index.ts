@@ -1,275 +1,150 @@
-/**
- * JJ Checkpoint Extension
- *
- * Captures jj operation log checkpoints at each turn so /fork and /tree can restore code state.
- * Supports feature workflow: /jj-start <name> → work → /jj-done (squash + clean description).
- *
- * Uses jj's native operation log — no stashes, no extra changes, no bookmarks.
- */
+import { readFile } from "node:fs/promises";
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { parseSessionEntries, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-const CUSTOM_TYPE = "jj-checkpoint";
-const FEATURE_TYPE = "jj-feature";
+import { customType, history } from "./history.js";
+import { Jj } from "./jj.js";
 
-interface CheckpointData {
-	entryId: string;
-	opId: string;
+import type { Checkpoint } from "./types.js";
+
+function branch(ctx: ExtensionContext, id?: string | null) {
+	const sm = ctx.sessionManager;
+	return history(sm.getEntries(), id === null ? [] : sm.getBranch(id));
 }
 
-interface FeatureData {
-	name: string;
-}
-
-export default function (pi: ExtensionAPI) {
-	const checkpoints = new Map<string, string>();
-	let currentEntryId: string | undefined;
-	let isJjRepo = false;
-	let activeFeature: string | undefined;
-
-	async function checkJjRepo(): Promise<boolean> {
-		if (isJjRepo) return true;
+export default function checkpoint(pi: ExtensionAPI) {
+	let active = false;
+	async function run(ctx: ExtensionContext, action: (jj: Jj) => Promise<void>) {
 		try {
-			await pi.exec("jj", ["root"]);
-			isJjRepo = true;
-			return true;
-		} catch {
-			return false;
+			await action(new Jj(pi, ctx.cwd));
+		} catch (error) {
+			if (ctx.hasUI) ctx.ui.notify(`jj-checkpoint: ${String(error)}`, "error");
+			else throw error;
 		}
 	}
 
-	async function captureCheckpoint(): Promise<void> {
-		if (!currentEntryId || !isJjRepo) return;
-
-		const { stdout } = await pi.exec("jj", ["op", "log", "--limit", "1", "--no-graph", "--template", "id"]);
-		const opId = stdout.trim();
-		if (opId) {
-			checkpoints.set(currentEntryId, opId);
-			pi.appendEntry(CUSTOM_TYPE, { entryId: currentEntryId, opId });
-		}
+	async function offer(ctx: ExtensionContext, point?: Checkpoint) {
+		if (!active || !ctx.hasUI || !point) return;
+		await run(ctx, async (jj) => jj.restore(point, ctx));
 	}
 
-	async function maybeRestore(entryId: string, ctx: any): Promise<void> {
-		const opId = checkpoints.get(entryId);
-		if (!opId || !ctx.hasUI) return;
-
-		const choice = await ctx.ui.select("Restore code state?", [
-			"Yes, restore repo to that point",
-			"No, keep current code",
-		]);
-
-		if (choice?.startsWith("Yes")) {
-			try {
-				await pi.exec("jj", ["op", "restore", opId]);
-				ctx.ui.notify("Repo restored to checkpoint", "info");
-			} catch (err: any) {
-				ctx.ui.notify(`Failed to restore: ${err?.message ?? String(err)}`, "error");
-			}
-		}
-	}
-
-	// Detect jj repo at session start and restore persisted state
-	pi.on("session_start", async (_event, ctx) => {
-		isJjRepo = await checkJjRepo();
-
-		for (const entry of ctx.sessionManager.getEntries()) {
-			if (entry.type !== "custom") continue;
-			if (entry.customType === CUSTOM_TYPE) {
-				const data = entry.data as CheckpointData;
-				if (data.entryId && data.opId) {
-					checkpoints.set(data.entryId, data.opId);
-				}
-			} else if (entry.customType === FEATURE_TYPE) {
-				const data = entry.data as FeatureData;
-				if (data.name) activeFeature = data.name;
-			}
-		}
-	});
-
-	// Track the current entry ID as the session evolves
-	pi.on("agent_start", async (_event, ctx) => {
-		const leaf = ctx.sessionManager.getLeafEntry();
-		if (leaf) currentEntryId = leaf.id;
-	});
-
-	pi.on("tool_result", async (_event, ctx) => {
-		const leaf = ctx.sessionManager.getLeafEntry();
-		if (leaf) currentEntryId = leaf.id;
-	});
-
-	// After code changes this turn, append to the current change's description
-	pi.on("turn_end", async (event) => {
-		if (!isJjRepo || !currentEntryId) return;
-
-		// Skip if no tools ran this turn
+	pi.on("session_start", async (event, ctx) => {
+		active = false;
 		try {
-			const { stdout: diffOut } = await pi.exec("jj", ["diff", "--stat"]);
-			const hasChanges = diffOut.trim().length > 0;
-			if (!hasChanges) return;
-		} catch {
+			await new Jj(pi, ctx.cwd).workspace();
+			active = true;
+		} catch (error) {
+			if (branch(ctx).length && ctx.hasUI) ctx.ui.notify(String(error), "warning");
 			return;
 		}
-
-		// Get current description
-		const { stdout: descOut } = await pi.exec("jj", ["log", "-r", "@", "--no-graph", "-T", "description"]);
-		const currentDesc = descOut.trim();
-
-		// Build appended description
-		const turnLine = `pi turn ${event.turnIndex}`;
-
-		// Skip if this turn is already recorded
-		const descLines = currentDesc.split(/\r?\n/).map((l) => l.trim());
-		if (descLines.includes(turnLine)) return;
-
-		const newDesc =
-			currentDesc && currentDesc !== "(no description set)" ? `${currentDesc}\n\n${turnLine}` : turnLine;
-
-		// Describe (append mode) — ignore failure (e.g., immutable commit)
-		try {
-			await pi.exec("jj", ["describe", "-m", newDesc]);
-			await captureCheckpoint();
-		} catch {
-			// Silently skip if describe fails
+		// Pi copies the path before the user for /fork and through the selected
+		// entry for /clone. Only act in the replacement runtime, never in a gate.
+		if (event.reason === "fork" && event.previousSessionFile) {
+			const sm = ctx.sessionManager;
+			const source = parseSessionEntries(await readFile(event.previousSessionFile, "utf8"));
+			const last = history(
+				source.filter((e) => e.type !== "session"),
+				sm.getBranch(),
+			).at(-1);
+			// A clone ending exactly on a turn message omits its following custom entry.
+			if (last?.kind === "turn" && last.entryId !== branch(ctx).at(-1)?.entryId) pi.appendEntry(customType, last);
 		}
+		if (event.reason !== "new" && event.reason !== "reload") await offer(ctx, branch(ctx).at(-1));
 	});
 
-	// Create a new empty change on top
-	pi.registerCommand("jj-new", {
-		description: "Create a new jj change (jj new)",
-		handler: async (_args, ctx) => {
-			if (!isJjRepo) {
-				ctx.ui.notify("Not in a jj repo", "error");
+	let navigation: { point?: Checkpoint; signal: AbortSignal } | undefined;
+	pi.on("session_before_tree", (event, ctx) => {
+		navigation = { point: branch(ctx, event.preparation.targetId).at(-1), signal: event.signal };
+	});
+	pi.on("session_tree", async (_event, ctx) => {
+		const pending = navigation;
+		navigation = undefined;
+		if (pending && !pending.signal.aborted) await offer(ctx, pending.point);
+	});
+
+	async function capture(
+		ctx: ExtensionContext,
+		data: Pick<Checkpoint, "kind" | "entryId" | "name" | "toolResultEntryIds">,
+	) {
+		if (!active && data.kind !== "manual") return;
+		await run(ctx, async (jj) => {
+			const last = branch(ctx).at(-1);
+			const snapshot = await jj.snapshot();
+			if (
+				last?.root === snapshot.root &&
+				last.workspace === snapshot.workspace &&
+				last.treeId === snapshot.treeId &&
+				data.kind !== "manual"
+			)
 				return;
-			}
-			try {
-				await pi.exec("jj", ["new"]);
-				ctx.ui.notify("Created new change", "info");
-			} catch (err: any) {
-				ctx.ui.notify(`jj new failed: ${err?.message ?? String(err)}`, "error");
-			}
-		},
-	});
+			pi.appendEntry(customType, { version: 2, ...snapshot, ...data } satisfies Checkpoint);
+		});
+	}
 
-	// Start a feature — bookmark the current change
-	pi.registerCommand("jj-start", {
-		description: "Start a feature — bookmark the current change",
+	// Before Pi persists the user message, so even a fork before it includes the baseline.
+	pi.on("before_agent_start", async (_event, ctx) =>
+		capture(ctx, { kind: "baseline", entryId: ctx.sessionManager.getLeafId() }),
+	);
+	pi.on("turn_end", async (event, ctx) =>
+		capture(ctx, {
+			kind: "turn",
+			entryId: event.messageEntryId,
+			toolResultEntryIds: event.toolResultEntryIds,
+		}),
+	);
+
+	pi.registerCommand("jj-checkpoint", {
+		description: "Name the current JJ file state: /jj-checkpoint <name>",
 		handler: async (args, ctx) => {
+			await ctx.waitForIdle();
 			const name = args.trim();
 			if (!name) {
-				ctx.ui.notify("Usage: /jj-start <feature-name>", "error");
+				ctx.ui.notify("Usage: /jj-checkpoint <name>", "warning");
 				return;
 			}
-			if (!isJjRepo) {
-				ctx.ui.notify("Not in a jj repo", "error");
-				return;
-			}
-			if (activeFeature) {
-				const overwrite = await ctx.ui.confirm(
-					"Active feature exists",
-					`Already tracking "${activeFeature}". Overwrite?`,
-				);
-				if (!overwrite) return;
-			}
-			try {
-				await pi.exec("jj", ["bookmark", "create", name]);
-				activeFeature = name;
-				pi.appendEntry(FEATURE_TYPE, { name });
-				ctx.ui.notify(`Started feature: ${name}`, "info");
-			} catch (err: any) {
-				ctx.ui.notify(`Failed: ${err?.message ?? String(err)}`, "error");
-			}
+			await capture(ctx, { kind: "manual", name, entryId: ctx.sessionManager.getLeafId() });
 		},
 	});
 
-	// Finish feature — squash changes and write clean description
-	pi.registerCommand("jj-done", {
-		description: "Finish feature — squash changes and write clean description",
-		handler: async (_args, ctx) => {
-			if (!isJjRepo) {
-				ctx.ui.notify("Not in a jj repo", "error");
-				return;
-			}
-			if (!activeFeature) {
-				ctx.ui.notify("No active feature. Start one with /jj-start <name>", "error");
-				return;
-			}
-
-			try {
-				// Show the feature stack
-				const { stdout: logOut } = await pi.exec("jj", ["log", "-r", `${activeFeature}::@`]);
-				ctx.ui.notify(`Feature stack:\n${logOut}`, "info");
-
-				// Count changes in the feature range
-				const { stdout: countOut } = await pi.exec("jj", [
-					"log",
-					"-r",
-					`${activeFeature}::@`,
-					"--no-graph",
-					"-T",
-					'change_id ++ "\\n"',
-				]);
-				const changeCount = countOut.trim().split("\n").filter(Boolean).length;
-				const squashesNeeded = Math.max(0, changeCount - 1);
-
-				if (squashesNeeded === 0) {
-					ctx.ui.notify("Only one change — no squashing needed.", "info");
-				} else {
-					const ok = await ctx.ui.confirm("Squash changes?", `Combine ${changeCount} changes into one?`);
-					if (!ok) return;
-
-					// Squash down: move @ into @-, then abandon the empty shell
-					for (let i = 0; i < squashesNeeded; i++) {
-						await pi.exec("jj", ["squash", "--from", "@", "--into", "@-"]);
-						try {
-							await pi.exec("jj", ["abandon", "@"]);
-						} catch {
-							// harmless if jj already auto-abandoned the emptied commit
-						}
-					}
-				}
-
-				// Prompt for clean description
-				const { stdout: descOut } = await pi.exec("jj", ["log", "-r", "@", "--no-graph", "-T", "description"]);
-				const rawDesc = descOut.trim();
-
-				const cleanDesc = await ctx.ui.input(
-					"Clean description",
-					rawDesc === "(no description set)" ? "" : rawDesc,
-				);
-				if (cleanDesc) {
-					await pi.exec("jj", ["describe", "-m", cleanDesc]);
-				}
-
-				// Clean up bookmark
-				await pi.exec("jj", ["bookmark", "delete", activeFeature]);
-				activeFeature = undefined;
-				ctx.ui.notify("Feature complete! Starting fresh change.", "info");
-
-				// Fresh empty change for the next feature
-				await pi.exec("jj", ["new"]);
-			} catch (err: any) {
-				ctx.ui.notify(`Failed: ${err?.message ?? String(err)}`, "error");
-			}
-		},
-	});
-
-	// Offer to restore code state when forking
-	pi.on("session_before_fork", async (event, ctx) => {
-		await maybeRestore(event.entryId, ctx);
-	});
-
-	// Offer to restore code state when navigating tree
-	pi.on("session_before_tree", async (event, ctx) => {
-		const leafId = ctx.sessionManager.getLeafId();
-		if (leafId) {
-			await maybeRestore(leafId, ctx);
+	async function pick(ctx: ExtensionContext, title: string) {
+		const points = branch(ctx);
+		const labels = points.map((p, i) => `${i + 1}. ${p.name ?? p.kind} ${p.commitId.slice(0, 12)}`);
+		if (!points.length) {
+			ctx.ui.notify("No V2 checkpoints on this path", "warning");
+			return;
 		}
+		const selected = await ctx.ui.select(title, labels);
+		return selected ? points[labels.indexOf(selected)] : undefined;
+	}
+
+	pi.registerCommand("jj-diff", {
+		description: "Compare two historical checkpoints on this branch",
+		handler: async (_, ctx) =>
+			run(ctx, async (jj) => {
+				if (!ctx.hasUI) return;
+				const from = await pick(ctx, "Diff from");
+				if (!from) return;
+				const to = await pick(ctx, "Diff to");
+				if (to) ctx.ui.notify((await jj.diff(from, to)) || "Identical trees", "info");
+			}),
+	});
+	pi.registerCommand("jj-restore", {
+		description: "Preview and restore a historical checkpoint",
+		handler: async (_, ctx) => {
+			await ctx.waitForIdle();
+			if (!ctx.hasUI) return;
+			const point = await pick(ctx, "Restore checkpoint");
+			if (point) await offer(ctx, point);
+		},
 	});
 
-	// Reset per-prompt state
-	pi.on("agent_end", async () => {
-		// Keep checkpoints Map for fork/tree restore within the session;
-		// only reset the transient current entry tracker.
-		currentEntryId = undefined;
+	pi.registerCommand("jj-new", {
+		description: "Create a new JJ change",
+		handler: async (_, ctx) =>
+			run(ctx, async (jj) => {
+				await ctx.waitForIdle();
+				await jj.newChange();
+				ctx.ui.notify("Created new change", "info");
+			}),
 	});
 }
