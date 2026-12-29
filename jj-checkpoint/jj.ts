@@ -111,7 +111,9 @@ export class Jj {
 		};
 		await check();
 		const message = `${point.workspace}: ${point.root}\nTarget: ${point.commitId}\n${diff}\nCreate a new change? Current files will remain in @-.`;
-		if (!(await ctx.ui.confirm("Restore JJ files?", message))) return;
+		const yes = "Yes, restore files";
+		const choice = await ctx.ui.select(`Restore JJ files?\n${message}`, ["No, keep current files", yes]);
+		if (choice !== yes) return;
 		await this.validate(point);
 		await check();
 		const backup = await this.snapshot();

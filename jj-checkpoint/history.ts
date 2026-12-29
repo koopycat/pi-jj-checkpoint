@@ -25,21 +25,25 @@ function valid(value: unknown): value is Checkpoint {
 
 // A turn's custom entry follows the messages it describes. Index those exact
 // messages too, but never project a later manual/baseline onto its parent.
-export function history(entries: SessionEntry[], path: SessionEntry[]) {
-	const points = new Map<string, Checkpoint>();
+export function checkpointEntries(entries: SessionEntry[], path: SessionEntry[]) {
+	const points = new Map<string, { point: Checkpoint; timestamp: string }>();
 	for (const entry of entries) {
 		if (entry.type !== "custom" || entry.customType !== customType || !valid(entry.data)) continue;
-		const point = entry.data;
-		points.set(entry.id, point);
-		if (point.kind === "turn" && point.entryId) {
-			points.set(point.entryId, point);
-			for (const id of point.toolResultEntryIds ?? []) points.set(id, point);
+		const record = { point: entry.data, timestamp: entry.timestamp };
+		points.set(entry.id, record);
+		if (entry.data.kind === "turn" && entry.data.entryId) {
+			points.set(entry.data.entryId, record);
+			for (const id of entry.data.toolResultEntryIds ?? []) points.set(id, record);
 		}
 	}
-	const result: Checkpoint[] = [];
+	const result: { point: Checkpoint; timestamp: string }[] = [];
 	for (const entry of path) {
-		const point = points.get(entry.id);
-		if (point && result.at(-1) !== point) result.push(point);
+		const record = points.get(entry.id);
+		if (record && result.at(-1) !== record) result.push(record);
 	}
 	return result;
+}
+
+export function history(entries: SessionEntry[], path: SessionEntry[]) {
+	return checkpointEntries(entries, path).map(({ point }) => point);
 }

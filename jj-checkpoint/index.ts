@@ -1,8 +1,9 @@
 import { readFile } from "node:fs/promises";
 
 import { parseSessionEntries, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { truncateToWidth } from "@earendil-works/pi-tui";
 
-import { customType, history } from "./history.js";
+import { checkpointEntries, customType, history } from "./history.js";
 import { Jj } from "./jj.js";
 
 import type { Checkpoint } from "./types.js";
@@ -10,6 +11,24 @@ import type { Checkpoint } from "./types.js";
 function branch(ctx: ExtensionContext, id?: string | null) {
 	const sm = ctx.sessionManager;
 	return history(sm.getEntries(), id === null ? [] : sm.getBranch(id));
+}
+
+const builtins = new Set(["edit", "write", "bash", "powershell", "read", "grep", "find", "ls"]);
+
+function describe(point: Checkpoint, sm: ExtensionContext["sessionManager"]) {
+	if (point.kind === "baseline") return "Before prompt";
+	if (point.kind === "manual") {
+		const name = point.name?.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
+		return name ? truncateToWidth(`Manual: ${name}`, 36) : "Manual: unnamed";
+	}
+	const tools = new Set<string>();
+	for (const id of point.toolResultEntryIds ?? []) {
+		const entry = sm.getEntry(id);
+		if (entry?.type !== "message" || entry.message.role !== "toolResult") continue;
+		const name = entry.message.toolName;
+		tools.add(builtins.has(name) ? name : "custom tool");
+	}
+	return tools.size ? truncateToWidth([...tools].join(" + "), 36) : "Files changed";
 }
 
 export default function checkpoint(pi: ExtensionAPI) {
@@ -107,14 +126,21 @@ export default function checkpoint(pi: ExtensionAPI) {
 	});
 
 	async function pick(ctx: ExtensionContext, title: string) {
-		const points = branch(ctx);
-		const labels = points.map((p, i) => `${i + 1}. ${p.name ?? p.kind} ${p.commitId.slice(0, 12)}`);
+		const sm = ctx.sessionManager;
+		const points = checkpointEntries(sm.getEntries(), sm.getBranch());
+		const labels = points.map(({ point, timestamp }, i) => {
+			const date = new Date(timestamp);
+			const time = Number.isNaN(date.getTime())
+				? "--:--"
+				: `${date.toISOString().slice(5, 16).replace("T", " ")}Z`;
+			return `${i + 1}. ${time}  ${describe(point, sm)}  ${point.commitId.slice(0, 10)}`;
+		});
 		if (!points.length) {
 			ctx.ui.notify("No V2 checkpoints on this path", "warning");
 			return;
 		}
 		const selected = await ctx.ui.select(title, labels);
-		return selected ? points[labels.indexOf(selected)] : undefined;
+		return selected ? points[labels.indexOf(selected)]?.point : undefined;
 	}
 
 	pi.registerCommand("jj-diff", {

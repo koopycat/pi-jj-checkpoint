@@ -35,10 +35,9 @@ afterEach(() => {
 function runtime(sm = SessionManager.create(cwd, join(temp, "sessions"))) {
 	const hooks = new Map<string, (event: unknown, ctx: unknown) => Promise<void>>();
 	const commands = new Map<string, (args: string, ctx: unknown) => Promise<void>>();
-	const confirm = vi.fn(async (_title: string, _message: string) => false);
 	const notify = vi.fn();
-	const select = vi.fn(async (_title: string, choices: string[]) => choices[0]);
-	const ctx = { cwd, sessionManager: sm, hasUI: true, ui: { confirm, notify, select }, waitForIdle: async () => {} };
+	const select = vi.fn(async (_title: string, choices: string[]): Promise<string | undefined> => choices[0]);
+	const ctx = { cwd, sessionManager: sm, hasUI: true, ui: { notify, select }, waitForIdle: async () => {} };
 	const pi = {
 		on: hooks.set.bind(hooks),
 		registerCommand: (key: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) =>
@@ -97,7 +96,6 @@ function runtime(sm = SessionManager.create(cwd, join(temp, "sessions"))) {
 		emit,
 		command,
 		turn,
-		confirm,
 		notify,
 		select,
 		ctx,
@@ -121,8 +119,9 @@ it("preserves manual edits as parent and never touches a second workspace or its
 	await r.adapter.restore(target, context);
 	expect(op()).toBe(previous);
 	expect(read()).toBe("manual");
-	expect(r.confirm.mock.calls[0]?.[1]).toContain("code");
-	r.confirm.mockResolvedValue(true);
+	expect(r.select.mock.calls[0]?.[0]).toContain("code");
+	expect(r.select.mock.calls[0]?.[1]).toEqual(["No, keep current files", "Yes, restore files"]);
+	r.select.mockResolvedValue("Yes, restore files");
 	await r.adapter.restore(target, context);
 	expect(read()).toBe("initial");
 	expect(jj("file", "show", "-r", "@-", "code")).toBe("manual");
@@ -137,10 +136,10 @@ it("fails closed on drift, missing revision, wrong workspace or no UI", async ()
 	await r.adapter.restore(target, { ...ctx, hasUI: false });
 	await expect(r.adapter.restore({ ...target, workspace: "other" }, ctx)).rejects.toThrow(/workspace/);
 	await expect(r.adapter.restore({ ...target, commitId: "a".repeat(40) }, ctx)).rejects.toThrow();
-	expect(r.confirm).not.toHaveBeenCalled();
-	r.confirm.mockImplementation(async () => {
+	expect(r.select).not.toHaveBeenCalled();
+	r.select.mockImplementation(async () => {
 		write("during dialog");
-		return true;
+		return "Yes, restore files";
 	});
 	const before = op();
 	await expect(r.adapter.restore(target, ctx)).rejects.toThrow(/changed/);
@@ -170,13 +169,49 @@ it("records exact turns, not reads or descriptions, and diffs saved trees after 
 	const resumed = runtime(SessionManager.open(String(r.sm.getSessionFile())));
 	await resumed.emit("session_start", { reason: "resume" });
 	expect(resumed.points()).toEqual(r.points());
-	expect(resumed.confirm).toHaveBeenCalledOnce();
+	expect(resumed.select).toHaveBeenCalledOnce();
+	expect(resumed.select.mock.calls[0]?.[1][0]).toMatch(/^No/);
 	resumed.select
 		.mockImplementationOnce(async (_, choices) => choices[1])
 		.mockImplementationOnce(async (_, choices) => choices[2]);
 	await resumed.command("jj-diff");
+	const rows = resumed.select.mock.calls[1]?.[1];
+	expect(rows).toEqual(resumed.select.mock.calls[2]?.[1]);
+	expect(rows?.[0]).toContain("Before prompt");
+	expect(rows?.[1]).toMatch(/^2\. \d\d-\d\d \d\d:\d\dZ  bash  [a-f0-9]{10}$/);
+	expect(rows?.[3]).toContain("Manual: named");
 	expect(resumed.notify).toHaveBeenCalledWith(expect.stringMatching(/-one[\s\S]*\+two/), "info");
 	expect(read()).toBe("later");
+}, 20000);
+
+it("picks old V2 records by row and restores only on explicit approval", async () => {
+	const r = runtime();
+	await r.emit("session_start", { reason: "startup" });
+	const snapshot = await r.adapter.snapshot();
+	const data = { version: 2, ...snapshot, kind: "turn", entryId: "missing", toolResultEntryIds: [] };
+	r.sm.appendCustomEntry("jj-checkpoint", data);
+	const manual = { version: 2, ...snapshot, kind: "manual", entryId: null, name: `saved\n${"x".repeat(100)}` };
+	r.sm.appendCustomEntry("jj-checkpoint", manual);
+	r.sm.appendCustomEntry("jj-checkpoint", manual);
+	write("later");
+	const before = op();
+	await r.command("jj-restore");
+	const rows = r.select.mock.calls[0]?.[1];
+	expect(rows?.[0]).toContain("Files changed");
+	expect(rows?.[1]).toContain("Manual: saved x");
+	expect(rows?.[1]?.length).toBeLessThan(75);
+	expect(new Set(rows).size).toBe(3);
+	expect(r.select.mock.calls[1]?.[1][0]).toMatch(/^No/);
+	for (const answer of [undefined, "Yes"]) {
+		r.select.mockImplementationOnce(async (_, choices) => choices[2]).mockResolvedValueOnce(answer);
+		await r.command("jj-restore");
+	}
+	expect(op()).toBe(before);
+	expect(read()).toBe("later");
+	r.select.mockImplementationOnce(async (_, choices) => choices[1]).mockResolvedValueOnce("Yes, restore files");
+	await r.command("jj-restore");
+	expect(read()).toBe("initial");
+	expect(jj("file", "show", "-r", "@-", "code")).toBe("later");
 }, 20000);
 
 it("waits for successful tree navigation and resolves only the selected ancestry", async () => {
@@ -184,11 +219,11 @@ it("waits for successful tree navigation and resolves only the selected ancestry
 	await r.emit("session_start", { reason: "startup" });
 	const first = await r.turn("one");
 	const second = await r.turn("two");
-	r.confirm.mockResolvedValue(true);
+	r.select.mockResolvedValue("Yes, restore files");
 	const cancel = new AbortController();
 	await r.emit("session_before_tree", { preparation: { targetId: first.tool }, signal: cancel.signal });
 	cancel.abort();
-	expect(r.confirm).not.toHaveBeenCalled();
+	expect(r.select).not.toHaveBeenCalled();
 	expect(read()).toBe("two");
 	await r.emit("session_before_tree", {
 		preparation: { targetId: second.user },
@@ -221,7 +256,7 @@ it("follows Pi's copied path before a fork and at a clone, including a terminal 
 	] as const) {
 		const source = SessionManager.open(previousSessionFile, join(temp, "sessions"));
 		const copy = runtime(SessionManager.open(String(source.createBranchedSession(String(id)))));
-		copy.confirm.mockResolvedValue(true);
+		copy.select.mockResolvedValue("Yes, restore files");
 		await copy.emit("session_start", { reason: "fork", previousSessionFile });
 		expect(read()).toBe(expected);
 		expect(copy.points().at(-1)?.treeId).toBe((await copy.adapter.snapshot()).treeId);
