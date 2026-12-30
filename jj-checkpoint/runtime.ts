@@ -5,9 +5,11 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 
 import { checkpointEntries, customType, history } from "./history.js";
 import { Jj } from "./jj.js";
+import { milestoneLabel } from "./milestones.js";
 import { registerTools } from "./tools.js";
+import { observeVerification } from "./verification.js";
 
-import type { Checkpoint } from "./types.js";
+import type { Checkpoint, OrdinaryCheckpoint } from "./types.js";
 import type { Workspace } from "./workspace.js";
 
 function branch(ctx: ExtensionContext, id?: string | null) {
@@ -18,6 +20,7 @@ function branch(ctx: ExtensionContext, id?: string | null) {
 const builtins = new Set(["edit", "write", "bash", "powershell", "read", "grep", "find", "ls"]);
 
 function describe(point: Checkpoint, sm: ExtensionContext["sessionManager"]) {
+	if (point.kind === "milestone") return milestoneLabel(point.milestone);
 	if (point.kind === "baseline") return "Before prompt";
 	if (point.kind === "manual") {
 		const name = point.name?.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
@@ -34,7 +37,9 @@ function describe(point: Checkpoint, sm: ExtensionContext["sessionManager"]) {
 }
 
 export default function register(pi: ExtensionAPI, workspace: Workspace) {
-	registerTools(pi, workspace, describe);
+	const semantic = process.env.PI_JJ_CHECKPOINT_SEMANTIC !== "0";
+	registerTools(pi, workspace, describe, semantic);
+	if (semantic) observeVerification(pi, workspace);
 	async function run(ctx: ExtensionContext, action: (jj: Jj) => Promise<void>) {
 		try {
 			await action(new Jj(pi, workspace, ctx.cwd));
@@ -46,7 +51,8 @@ export default function register(pi: ExtensionAPI, workspace: Workspace) {
 
 	async function offer(ctx: ExtensionContext, point?: Checkpoint) {
 		if (!ctx.hasUI || !point) return;
-		await run(ctx, async (jj) => jj.restore(point, ctx));
+		const label = point.kind === "milestone" ? milestoneLabel(point.milestone) : undefined;
+		await run(ctx, async (jj) => jj.restore(point, ctx, label));
 	}
 
 	pi.on("session_start", async (event, ctx) => {
@@ -89,10 +95,11 @@ export default function register(pi: ExtensionAPI, workspace: Workspace) {
 
 	async function capture(
 		ctx: ExtensionContext,
-		data: Pick<Checkpoint, "kind" | "entryId" | "name" | "toolResultEntryIds">,
+		data: Pick<OrdinaryCheckpoint, "kind" | "entryId" | "name" | "toolResultEntryIds">,
 	) {
 		await run(ctx, async (jj) => {
-			const last = branch(ctx).at(-1);
+			// Milestones are additive: they must not suppress the existing turn or baseline records.
+			const last = branch(ctx).findLast((point) => point.kind !== "milestone");
 			const snapshot = await jj.snapshot();
 			if (
 				last?.root === snapshot.root &&

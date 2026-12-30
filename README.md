@@ -35,7 +35,7 @@ Before a prompt, Pi records a baseline if the file tree differs from the active 
 - `/jj-restore` previews a saved state from that path. Confirm to restore files into a new change. The previous working copy stays reachable as its parent (`@-`); the notification gives its full ID.
 - `/jj-new` starts a new JJ change. `/jj-start` and `/jj-done` are retired. Manage descriptions, bookmarks and squashing yourself.
 
-Both pickers list checkpoints in path order, e.g. `2. 06-12 14:35Z  edit + bash  19bc871d23`. The time is the Pi checkpoint entry's UTC timestamp. The number distinguishes repeated names or identical commits. Automatic labels show `Before prompt`, built-in tool names, `custom tool` or `Files changed` when results are unavailable. These describe the turn, not which tool changed a file. Labels use existing V2 session metadata without migration, model calls, shell commands, prompt text, tool arguments or output. Manual names are displayed on one line and shortened; don't put secrets in them.
+Both pickers list checkpoints in path order, e.g. `2. 06-12 14:35Z  edit + bash  19bc871d23`. The time is the Pi checkpoint entry's UTC timestamp. The number distinguishes repeated names or identical commits. Baseline and turn labels show `Before prompt`, built-in tool names, `custom tool` or `Files changed`; they don't identify which tool changed a file. Semantic labels show the milestone purpose and name or the exact check that passed. Names are shortened for display; don't put secrets in them.
 
 Every restore preview defaults to **No, keep current files**. Enter on the default or Esc leaves files unchanged. Only **Yes, restore files** proceeds, after rechecking the workspace and previewed state.
 
@@ -43,15 +43,27 @@ Resume, `/tree`, `/fork` (before the user message) and `/clone` (through the sel
 
 V2 custom entries contain the workspace root and name, full commit and Git tree IDs and Pi entry references. V1 operation IDs and feature records are ignored. Checkpoints do not pin commits against garbage collection. Keep important work in normal JJ history. Session exports include checkpoint metadata and local paths.
 
+## Semantic checkpoints (2.4)
+
+- **Before refactor / before alternative:** Pi's tool guidelines ask the model to save a milestone *before* a significant architectural refactor or trying a different approach, without waiting to be asked. These can mark an unchanged tree.
+- **Implemented:** The model marks a coherent, nontrivial implementation after editing. The extension requires a different JJ tree from a known starting point: the latest checkpoint before the current user message, or a more recent baseline, manual point or intent milestone. Routine turn and verification records after the user message don't reset that starting point. The label describes intent, not correctness or test status.
+- **Passed: _command_:** A local built-in `bash` tool call must be the only tool call in its assistant message, run from the validated JJ workspace root, and report a structured exit code of zero through Pi's tool lifecycle. Accepted commands are exactly `just check`, `just test`, `pnpm test`, `pnpm lint`, `pnpm typecheck`, and `pytest`, ignoring only leading, trailing, and repeated spaces or tabs. No flags, paths, wrappers, environment assignments, pipes, redirects, quoting, multi-line or compound commands, nested calls, or user `!` commands qualify. Custom Bash tools, configured shell paths/prefixes, and `BASH_ENV`/`ENV` are not observed. Blocked, aborted, timed-out, nonzero, or missing/ambiguous results don't qualify; neither does text that says checks passed.
+
+Verification snapshots the JJ working copy before execution and checks the same workspace, revision and tree after execution. It does not detect changes reverted between snapshots or changes outside the JJ tree, and trusts the local executables and project recipes: `Passed: pnpm lint` means that command exited zero, not that any other check passed or that the recipe covered everything. The extension runs no extra checks and makes no model calls. It adds no command output or raw invocation arguments to checkpoint metadata; Pi itself still records normal tool calls and results in its transcript.
+
+V2 semantic entries use `kind: "milestone"` with `milestone: {purpose: "before_refactor" | "before_alternative" | "implemented", label: string}` or `milestone: {purpose: "verified", command: <one of the six commands above>}`. Baseline, turn and manual entries are unchanged. Identical consecutive milestones on the same active path, workspace and tree reuse the existing entry; intervening ordinary checkpoints on the same tree don't break the sequence. A different milestone or a recorded tree change does. Repeated explicit manual saves still create distinct IDs.
+
+Set `PI_JJ_CHECKPOINT_SEMANTIC=0` when launching Pi to disable new semantic milestones and remove their model guidance. No project files or settings changes are needed. Baseline, turn and manual checkpoints, existing milestones, and restore remain available.
+
 ## Model tools
 
 Only in a validated JJ workspace does Pi register the three native tools, before session startup. A plain `--tools read,jj_checkpoint_list` allowlist or `--exclude-tools jj_checkpoint_save` controls model access. `--no-tools` disables all model tools; `--no-builtin-tools` leaves these extension tools available. Automatic checkpoints need no routine tool calls or extra skill.
 
-- `jj_checkpoint_list({offset?: number})` returns up to 30 entries newest first, with UTC timestamps, kinds and short picker labels. IDs are Pi custom-entry IDs, not row numbers, names or revisions. Repeated names and unchanged trees still get distinct IDs.
+- `jj_checkpoint_list({offset?: number, milestonesOnly?: boolean})` returns up to 30 entries newest first, with UTC timestamps, kinds and short picker labels. `milestonesOnly: true` filters out baseline, turn and manual checkpoints before applying `offset`. IDs are Pi custom-entry IDs, not row numbers, names or revisions.
 - `jj_checkpoint_diff({from, to})` takes two distinct exact IDs. Both tools use only V2 records physically on the active path in the current workspace, even where navigation can associate a later checkpoint with a shared message. Diff validates both saved revisions and trees, never compares against live files, and returns a preview (400 lines or 16 KiB, controls sanitized). Truncation is marked; use the UI `/jj-diff` for more. No temporary patch file is written.
-- `jj_checkpoint_save({name})` saves a manual point and verifies the new session entry before returning its ID. Names must be nonblank, single-line, at most 80 Unicode code points and free of control and formatting characters. Explicit user request is a model guideline, not an interactive approval gate.
+- `jj_checkpoint_save({name, purpose?: "before_refactor" | "before_alternative" | "implemented"})` returns the saved or reused checkpoint ID. Omitting `purpose` is for explicit user-requested manual saves only (a model guideline, not an approval gate). There is no model-callable `verified` purpose. Names must be nonblank, single-line, at most 80 Unicode code points and free of control and formatting characters.
 
-Manual names and patch contents (including historical secrets and manual edits) can reach the model and session exports. Disable the relevant tools for sensitive workspaces. There is no model restore tool or shell fallback. Only the user should run `/jj-restore`; it replaces the whole tracked tree, not selected files, without rewinding the conversation.
+Checkpoint names and patch contents (including historical secrets and manual edits) can reach the model and session exports. Disable the relevant tools for sensitive workspaces. There is no model restore tool or shell fallback. Only the user should run `/jj-restore`; it replaces the whole tracked tree, not selected files, without rewinding the conversation.
 
 ## Development
 
@@ -64,4 +76,4 @@ pnpm typecheck
 pnpm test
 ```
 
-`pnpm test` runs all 23 Vitest tests. They use Pi's `SessionManager` and real `jj` and `git` in temporary repositories. No Pi package installation, model credentials, or network access are needed to run the tests after installing the dev dependencies.
+`pnpm test` runs the Vitest suite with Pi's `SessionManager` and real `jj` and `git` in temporary repositories. The verification integration test uses Pi's SDK, a synthetic provider stream, and real `pnpm test` commands through built-in Bash. No Pi package installation, model credentials, or network access are needed after installing the dev dependencies.

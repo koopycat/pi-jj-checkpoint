@@ -1,6 +1,6 @@
 {
   "name": "pi-jj-checkpoint",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Branch-aware file checkpoints for Pi sessions in Jujutsu workspaces.",
   "type": "module",
   "keywords": ["pi-package", "jujutsu", "checkpoint"],

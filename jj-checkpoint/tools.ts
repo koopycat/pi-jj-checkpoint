@@ -1,8 +1,10 @@
 import { truncateHead, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-import { customType, valid } from "./history.js";
+import { customType, workspaceCheckpoints } from "./history.js";
 import { Jj } from "./jj.js";
+import { milestoneLabel, saveMilestone } from "./milestones.js";
+import { intentPurposes, isIntentPurpose, validName } from "./types.js";
 
 import type { Checkpoint } from "./types.js";
 import type { Workspace } from "./workspace.js";
@@ -17,38 +19,38 @@ function result(text: string) {
 
 // Unlike navigation, never project a sibling's turn checkpoint onto a shared message.
 async function checkpoints(jj: Jj, ctx: ExtensionContext) {
-	const { root, workspace } = await jj.workspace();
-	return ctx.sessionManager.getBranch().flatMap((entry) => {
-		if (entry.type !== "custom" || entry.customType !== customType || !valid(entry.data)) return [];
-		const point = entry.data;
-		if (point.root !== root || point.workspace !== workspace) return [];
-		return [{ id: entry.id, timestamp: entry.timestamp, point }];
-	});
+	const location = await jj.workspace();
+	return workspaceCheckpoints(ctx.sessionManager.getBranch(), location);
 }
 
 export function registerTools(
 	pi: ExtensionAPI,
 	workspace: Workspace,
 	describe: (point: Checkpoint, sm: ExtensionContext["sessionManager"]) => string,
+	semantic: boolean,
 ) {
 	pi.registerTool({
 		name: list,
 		label: "List JJ checkpoints",
 		description:
-			"List up to 30 checkpoints on this Pi path and JJ workspace, newest first. Offset skips newer entries.",
+			"List up to 30 checkpoints on this Pi path and JJ workspace, newest first. Optionally show only semantic milestones; offset applies after filtering.",
 		promptSnippet: "List historical JJ checkpoint IDs and labels",
 		promptGuidelines: [
 			"Automatic JJ checkpoints need no routine tool calls. Use jj_checkpoint_list for history, not shell substitutes.",
 			"Only the user can run /jj-restore in the UI. It restores the whole tree including manual edits into a new change; @- keeps the previous state and the conversation stays intact.",
 		],
 		parameters: Type.Object(
-			{ offset: Type.Optional(Type.Integer({ minimum: 0 })) },
+			{
+				offset: Type.Optional(Type.Integer({ minimum: 0 })),
+				milestonesOnly: Type.Optional(Type.Boolean()),
+			},
 			{ additionalProperties: false },
 		),
 		executionMode: "sequential",
-		async execute(_, { offset = 0 }, signal, _update, ctx) {
+		async execute(_, { offset = 0, milestonesOnly = false }, signal, _update, ctx) {
 			try {
-				const points = await checkpoints(new Jj(pi, workspace, ctx.cwd, signal), ctx);
+				const points = (await checkpoints(new Jj(pi, workspace, ctx.cwd, signal), ctx))
+					.filter(({ point }) => !milestonesOnly || point.kind === "milestone");
 				const rows = points
 					.reverse()
 					.slice(offset, offset + 30)
@@ -98,7 +100,9 @@ export function registerTools(
 					partial || preview.truncated
 						? `\n[Diff truncated: showing ${preview.outputLines} lines, ${preview.outputBytes} bytes. User can inspect /jj-diff.]`
 						: "";
-				return result(`${from} -> ${to}\n${text ? preview.content : "Identical trees"}${notice}`);
+				const endpoint = ({ id, point }: typeof a) =>
+					point.kind === "milestone" ? `${id} (${milestoneLabel(point.milestone)})` : id;
+				return result(`${endpoint(a)} -> ${endpoint(b)}\n${text ? preview.content : "Identical trees"}${notice}`);
 			} catch {
 				throw new Error("Cannot compare checkpoints. Check workspace and saved revision availability.");
 			}
@@ -108,27 +112,42 @@ export function registerTools(
 	pi.registerTool({
 		name: save,
 		label: "Save JJ checkpoint",
-		description:
-			"Save the current JJ tree as a named milestone and return its checkpoint ID. Use a short non-secret single-line name.",
-		promptSnippet: "Save a user-requested named JJ milestone",
+		description: semantic
+			? "Save the current JJ tree as a semantic milestone, or omit purpose for an explicit user-requested manual checkpoint. Use a short non-secret single-line name."
+			: "Save the current JJ tree as a named manual checkpoint when explicitly requested by the user.",
+		promptSnippet: semantic
+			? "Save a meaningful JJ milestone or a user-requested checkpoint"
+			: "Save a user-requested named JJ checkpoint",
 		promptGuidelines: [
-			"Use jj_checkpoint_save only when the user explicitly requests a manual milestone, never as routine backup or via shell commands.",
+			"Use jj_checkpoint_save without purpose only on explicit user request, never as routine backup or via shell commands.",
+			...(semantic
+				? [
+					"Call jj_checkpoint_save proactively before a significant architectural refactor (before_refactor) or a different approach (before_alternative). Call it alone and wait before editing.",
+					"Call jj_checkpoint_save with implemented after a coherent, nontrivial implementation with actual file changes. Skip routine work. Use short non-secret names without verification claims. Do not run checks solely to create a checkpoint.",
+				]
+				: []),
 		],
 		parameters: Type.Object(
-			{ name: Type.String({ minLength: 1, maxLength: 80 }) },
+			{
+				name: Type.String({ minLength: 1, maxLength: 80 }),
+				...(semantic ? { purpose: Type.Optional(Type.Enum(intentPurposes)) } : {}),
+			},
 			{ additionalProperties: false },
 		),
 		executionMode: "sequential",
-		async execute(_, { name }, signal, _update, ctx) {
-			if (
-				typeof name !== "string" ||
-				!name.trim() ||
-				Array.from(name).length > 80 ||
-				/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)
-			)
+		async execute(_, { name, purpose }, signal, _update, ctx) {
+			if (!validName(name))
 				throw new Error("Use a non-blank single-line name of at most 80 characters without controls.");
+			if (purpose !== undefined && (!semantic || !isIntentPurpose(purpose)))
+				throw new Error("Unsupported JJ checkpoint purpose.");
 			try {
 				const snapshot = await new Jj(pi, workspace, ctx.cwd, signal).snapshot();
+				if (purpose !== undefined) {
+					const milestone = { purpose, label: name.trim() };
+					const saved = saveMilestone(pi, ctx, snapshot, milestone);
+					if (!saved) return result("No JJ milestone saved: the tree has not changed from a known starting point.");
+					return result(`${saved.created ? "Saved" : "Existing"} JJ checkpoint: ${saved.id} (${milestoneLabel(milestone)})`);
+				}
 				const sm = ctx.sessionManager;
 				const entryId = sm.getLeafId();
 				const point: Checkpoint = { version: 2, ...snapshot, kind: "manual", name: name.trim(), entryId };

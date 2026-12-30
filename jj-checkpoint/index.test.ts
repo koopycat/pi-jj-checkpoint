@@ -3,7 +3,10 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager,
+	type ExtensionAPI, type ExtensionContext, type SessionMessageEntry,
+} from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { history } from "./history.js";
@@ -24,24 +27,45 @@ const write = (value: string) => {
 const read = () => readFileSync(join(cwd, "code"), "utf8");
 const op = () => jj("--ignore-working-copy", "op", "log", "-n1", "--no-graph", "-T", "id");
 beforeEach(() => {
+	vi.stubEnv("PI_JJ_CHECKPOINT_SEMANTIC", undefined);
 	temp = realpathSync(mkdtempSync(join(tmpdir(), "jj-checkpoint-")));
 	cwd = join(temp, "repo");
 	execFileSync("jj", ["git", "init", cwd], { cwd: temp, env, stdio: "pipe" });
 	write("initial");
 });
 afterEach(() => {
+	vi.unstubAllEnvs();
 	rmSync(temp, { recursive: true, force: true });
 });
+
+type Assistant = Extract<SessionMessageEntry["message"], { role: "assistant" }>;
+function assistant(content: Assistant["content"] = []): Assistant {
+	return {
+		role: "assistant", content, timestamp: Date.now(), api: "openai-completions", provider: "test", model: "test",
+		stopReason: content.some((part) => part.type === "toolCall") ? "toolUse" : "stop",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+	};
+}
+
+function bashCall(command: string) {
+	return { type: "toolCall" as const, id: "verify", name: "bash", arguments: { command } };
+}
 
 async function runtime(sm = SessionManager.create(cwd, join(temp, "sessions"))) {
 	const hooks = new Map<string, (event: unknown, ctx: unknown) => Promise<void>>();
 	const commands = new Map<string, (args: string, ctx: unknown) => Promise<void>>();
 	const notify = vi.fn();
 	const select = vi.fn(async (_title: string, choices: string[]): Promise<string | undefined> => choices[0]);
-	const ctx = { cwd, sessionManager: sm, hasUI: true, ui: { notify, select }, waitForIdle: async () => {} };
+	const ctx = {
+		cwd, sessionManager: sm, hasUI: true, ui: { notify, select }, waitForIdle: async () => {},
+		signal: undefined as AbortSignal | undefined,
+	};
 	type Tool = {
 		name: string;
 		executionMode: string;
+		parameters: { properties: Record<string, unknown> };
+		promptGuidelines: string[];
 		execute: (
 			id: string,
 			args: object,
@@ -55,7 +79,11 @@ async function runtime(sm = SessionManager.create(cwd, join(temp, "sessions"))) 
 		const result = spawnSync(command, args, { cwd: options.cwd ?? cwd, env, encoding: "utf8" });
 		return Promise.resolve({ ...result, code: result.status });
 	});
+	const settings = { shellCommandPrefix: undefined as string | undefined };
+	const bash = { name: "bash", sourceInfo: { source: "builtin", path: "builtin:bash" } };
 	const pi = {
+		getSettings: () => settings,
+		getAllTools: () => [bash],
 		registerTool: (tool: Tool) => tools.set(tool.name, tool),
 		on: hooks.set.bind(hooks),
 		registerCommand: (key: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) =>
@@ -85,23 +113,7 @@ async function runtime(sm = SessionManager.create(cwd, join(temp, "sessions"))) 
 	async function turn(value?: string) {
 		await emit("before_agent_start");
 		const user = sm.appendMessage({ role: "user", content: "prompt", timestamp: Date.now() });
-		const messageEntryId = sm.appendMessage({
-			role: "assistant",
-			content: [],
-			timestamp: Date.now(),
-			api: "openai-completions",
-			provider: "test",
-			model: "test",
-			stopReason: "stop",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-		});
+		const messageEntryId = sm.appendMessage(assistant());
 		if (value) write(value);
 		const tool = sm.appendMessage({
 			role: "toolResult",
@@ -118,6 +130,8 @@ async function runtime(sm = SessionManager.create(cwd, join(temp, "sessions"))) 
 		sm,
 		pi,
 		exec,
+		settings,
+		bash,
 		hooks,
 		commands,
 		tools,
@@ -423,3 +437,198 @@ it("does not snapshot through a bookmark or rebase a child", async () => {
 	expect(op()).toBe(before);
 	expect(read()).toBe("edit");
 });
+
+it("stores intent milestones on the active path, keeps turn history, and exposes historical diff and confirmed restore", async () => {
+	const r = await runtime();
+	await r.turn();
+	const save = (purpose: string, name: string) => r.call("save", { purpose, name });
+	await expect(save("verified", "pnpm test")).rejects.toThrow(/purpose/);
+	expect(await save("implemented", "No edits")).toMatch(/^No JJ milestone/);
+	expect(await save("before_refactor", " Routing design ")).toContain("Before refactor: Routing design");
+	const from = r.sm.getLeafId();
+	expect(await save("before_refactor", "Routing design")).toContain(`Existing JJ checkpoint: ${from}`);
+	expect(await save("before_alternative", "Try a queue")).toContain("Before alternative: Try a queue");
+	const editTurn = await r.turn("queued");
+	expect(r.points().at(-1)?.kind).toBe("turn");
+	expect(await save("implemented", "Queue routing")).toContain("Implemented: Queue routing");
+	const to = r.sm.getLeafId();
+	expect(await save("implemented", "Queue routing")).toContain(`Existing JJ checkpoint: ${to}`);
+	expect(await save("implemented", "Different label")).toMatch(/^No JJ milestone/);
+	await r.call("save", { name: "Requested manually" });
+	const resumed = await runtime(SessionManager.open(String(r.sm.getSessionFile())));
+	const list = await resumed.call("list", { milestonesOnly: true });
+	expect(list).toContain("3 checkpoints");
+	expect(list).toContain(`${to} `);
+	expect(list).not.toContain("Requested manually");
+	expect(await resumed.call("list", { milestonesOnly: true, offset: 1 })).not.toContain(`${to} `);
+	const diff = await resumed.call("diff", { from, to });
+	expect(diff).toMatch(/Before refactor: Routing design.*Implemented: Queue routing/);
+	expect(diff).toMatch(/-initial[\s\S]*\+queued/);
+	write("newer");
+	await resumed.emit("session_start", { reason: "resume" });
+	expect(read()).toBe("newer");
+	resumed.select.mockImplementationOnce(async (_, choices) => choices.find((row) => row.includes("Implemented:")))
+		.mockResolvedValueOnce("Yes, restore files");
+	await resumed.command("jj-restore");
+	expect(resumed.select.mock.calls.at(-1)?.[0]).toContain("Implemented: Queue routing");
+	expect(read()).toBe("queued");
+	resumed.sm.branch(editTurn.tool);
+	expect(await resumed.call("list", { milestonesOnly: true })).not.toContain(`${to} `);
+}, 20000);
+
+it("turns off semantic triggers and guidance without affecting manual tools or existing milestones", async () => {
+	const original = await runtime();
+	await original.turn();
+	await original.call("save", { purpose: "before_refactor", name: "Routing" });
+	vi.stubEnv("PI_JJ_CHECKPOINT_SEMANTIC", "0");
+	const off = await runtime(SessionManager.open(String(original.sm.getSessionFile())));
+	expect(off.hooks.has("tool_call")).toBe(false);
+	expect(off.tools.get("jj_checkpoint_save")?.parameters.properties).not.toHaveProperty("purpose");
+	expect(off.tools.get("jj_checkpoint_save")?.promptGuidelines.join()).not.toContain("before_refactor");
+	await expect(off.call("save", { purpose: "implemented", name: "Routing" })).rejects.toThrow(/purpose/);
+	await off.call("save", { name: "manual" });
+	await off.turn("new code");
+	expect(off.points().at(-1)?.kind).toBe("turn");
+	expect(await off.call("list", { milestonesOnly: true })).toContain("Before refactor: Routing");
+}, 20000);
+
+it("fails closed on lookalikes, siblings, wrong backend/cwd, input rewrites, failures and aborts", async () => {
+	vi.stubEnv("BASH_ENV", undefined);
+	vi.stubEnv("ENV", undefined);
+	const r = await runtime();
+	const command = "just check";
+	const ok = { exit_code: 0, output: "not checkpoint metadata" };
+	async function start(text = command, { nested = false, sibling = false } = {}) {
+		const call = bashCall(text);
+		r.sm.appendMessage(assistant([call, ...(sibling ? [{ ...call, id: "other" }] : [])]));
+		await r.emit("tool_call", { ...call, toolCallId: call.id, toolName: call.name, input: call.arguments,
+			...(nested ? { parentToolCallId: "parent" } : {}) });
+	}
+	async function end({ input = command, status = ok as unknown, error = false, noResult = false } = {}) {
+		const base = { toolCallId: "verify", toolName: "bash", isError: error };
+		if (!noResult) await r.emit("tool_result", { ...base, input: { command: input }, structuredContent: status });
+		await r.emit("tool_execution_end", { ...base, durationMs: noResult ? undefined : 1,
+			result: { structuredContent: status, content: [{ type: "text", text: "All tests passed" }] } });
+	}
+	for (const text of ["echo 'just check'", "just check && true", "just test;", "just test\necho ok", "pnpm test --filter x",
+		"pytest -k small", "cd other && pytest", "pytest | tee out", "pytest > out", "CI=1 pnpm lint", "pnpm run test"]) {
+		await start(text);
+		await end({ input: text });
+	}
+	await start(command, { nested: true });
+	await end();
+	await start(command, { sibling: true });
+	await end();
+	r.settings.shellCommandPrefix = "cd other";
+	await start();
+	await end();
+	r.settings.shellCommandPrefix = undefined;
+	r.bash.sourceInfo.path = "extension.ts";
+	await start();
+	await end();
+	r.bash.sourceInfo.path = "builtin:bash";
+	await start();
+	r.ctx.cwd = temp;
+	await end();
+	r.ctx.cwd = cwd;
+	await start();
+	await end({ input: "echo fake" });
+	await start();
+	await end({ status: { exit_code: 2, output: "success-looking prose" } });
+	await start();
+	await end({ status: { output: "exit_code: 0" } });
+	await start();
+	await end({ error: true });
+	await start();
+	await end({ noResult: true });
+	const abort = new AbortController();
+	r.ctx.signal = abort.signal;
+	await start();
+	abort.abort();
+	await end();
+	expect(r.points()).toEqual([]);
+	expect(r.notify).not.toHaveBeenCalled();
+	r.ctx.signal = undefined;
+	for (const [text, expected] of [
+		["\t just\tcheck ", "just check"], ["just test", "just test"], ["pnpm test", "pnpm test"],
+		["pnpm lint", "pnpm lint"], ["pnpm typecheck", "pnpm typecheck"], ["pytest", "pytest"],
+	] as const) {
+		await start(text);
+		await end({ input: text });
+		expect(r.points().at(-1)).toMatchObject({ kind: "milestone", milestone: { purpose: "verified", command: expected } });
+	}
+	expect(r.points()).toHaveLength(6);
+}, 20000);
+
+it("observes actual Pi bash lifecycle with pnpm, dedups across prompts, and rejects failing or tree-changing tests", async () => {
+	vi.stubEnv("PI_OFFLINE", "1");
+	vi.stubEnv("GIT_CONFIG_GLOBAL", join(temp, "no-gitconfig"));
+	vi.stubEnv("BASH_ENV", undefined);
+	vi.stubEnv("ENV", undefined);
+	vi.stubEnv("JJ_USER", "Test");
+	vi.stubEnv("JJ_EMAIL", "test@example.org");
+	vi.stubEnv("JJ_CONFIG", "");
+	writeFileSync(join(cwd, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+	writeFileSync(join(cwd, "suite.test.cjs"), `
+const { test } = require('node:test');
+const { strictEqual } = require('node:assert');
+const { readFileSync, writeFileSync } = require('node:fs');
+test('fixture', () => {
+  console.log('fixture output intentionally not in checkpoint');
+  const value = readFileSync('code', 'utf8');
+  if (value === 'change') writeFileSync('code', 'changed by test');
+  else strictEqual(value, 'initial');
+});
+`);
+	const agentDir = join(temp, "agent");
+	mkdirSync(agentDir);
+	const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json") });
+	await modelRuntime.setRuntimeApiKey("openai", "fixture-only");
+	const model = new ModelRegistry(modelRuntime).find("openai", "gpt-4o");
+	if (!model) throw new Error("Missing fixture model");
+	const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: "off" });
+	const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, extensionFactories: [checkpoint] });
+	await resourceLoader.reload();
+	const sm = SessionManager.create(cwd, join(temp, "sessions"));
+	const { session } = await createAgentSession({
+		cwd, agentDir, modelRuntime, model, resourceLoader, settingsManager, sessionManager: sm, tools: ["bash"],
+	});
+	try {
+		expect(session.getActiveToolNames()).toEqual(["bash"]);
+		expect(session.systemPrompt).not.toContain("jj_checkpoint_save");
+		async function run(command: string, isError: boolean) {
+			const call = { ...bashCall(command), id: `verify-${sm.getEntries().length}` };
+			let first = true;
+			session.agent.streamFunction = (model) => {
+				const message = { ...assistant(first ? [call] : []), model: model.id, provider: model.provider, api: model.api };
+				first = false;
+				// Only the provider stream is synthetic. Pi dispatches the real tools and hooks.
+				return {
+					async *[Symbol.asyncIterator]() { yield { type: "done", message }; },
+					async result() { return message; },
+				} as unknown as Awaited<ReturnType<typeof session.agent.streamFunction>>;
+			};
+			await session.prompt("Run the fixture command");
+			const entries = sm.getBranch().flatMap((entry) => entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : []);
+			expect(entries.at(-1)).toMatchObject({ toolCallId: call.id, isError });
+		}
+		const milestones = () => history(sm.getEntries(), sm.getBranch()).filter((p) => p.kind === "milestone");
+		await run("pnpm test", false);
+		await run("pnpm test", false);
+		await run("echo 'pnpm test passed'", false);
+		await run("pnpm test && true", false);
+		expect(milestones()).toHaveLength(1);
+		expect(milestones()[0]).toMatchObject({ version: 2, milestone: { purpose: "verified", command: "pnpm test" } });
+		expect(Object.keys(milestones()[0] ?? {}).sort()).toEqual(["commitId", "entryId", "kind", "milestone", "root", "treeId", "version", "workspace"]);
+		expect(JSON.stringify(milestones())).not.toContain("fixture output");
+		write("fail");
+		await run("pnpm test", true);
+		write("change");
+		await run("pnpm test", false);
+		expect(read()).toBe("changed by test");
+		expect(milestones()).toHaveLength(1);
+		expect(history(sm.getEntries(), sm.getBranch()).at(-1)?.kind).toBe("turn");
+	} finally {
+		session.dispose();
+	}
+}, 30000);

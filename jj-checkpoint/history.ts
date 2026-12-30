@@ -1,6 +1,6 @@
 import { fullId } from "./workspace.js";
 
-import type { Checkpoint } from "./types.js";
+import { validMilestone, type Checkpoint, type Snapshot } from "./types.js";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
 export const customType = "jj-checkpoint";
@@ -15,12 +15,23 @@ export function valid(value: unknown): value is Checkpoint {
 		typeof p.workspace === "string" &&
 		(p.entryId === null || typeof p.entryId === "string") &&
 		(p.kind === "baseline" ||
+			(p.kind === "milestone" && validMilestone(p.milestone)) ||
 			(p.kind === "manual" && typeof p.name === "string") ||
 			(p.kind === "turn" &&
 				typeof p.entryId === "string" &&
 				Array.isArray(p.toolResultEntryIds) &&
 				p.toolResultEntryIds.every((id) => typeof id === "string")))
 	);
+}
+
+// These records are physically on the active path; no navigation projection.
+export function workspaceCheckpoints(path: SessionEntry[], location: Pick<Snapshot, "root" | "workspace">) {
+	return path.flatMap((entry, index) => {
+		if (entry.type !== "custom" || entry.customType !== customType || !valid(entry.data)) return [];
+		const point = entry.data;
+		if (point.root !== location.root || point.workspace !== location.workspace) return [];
+		return [{ id: entry.id, timestamp: entry.timestamp, point, index }];
+	});
 }
 
 // A turn's custom entry follows the messages it describes. Index those exact

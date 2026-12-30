@@ -121,7 +121,7 @@ export class Jj {
 		return { text: result.stdout, partial: false };
 	}
 
-	async restore(point: Snapshot, ctx: ExtensionContext) {
+	async restore(point: Snapshot, ctx: ExtensionContext, label?: string) {
 		if (!ctx.hasUI) return;
 		await this.validate(point);
 		const head = await this.workspace();
@@ -141,7 +141,7 @@ export class Jj {
 				throw changed;
 		};
 		await check();
-		const message = `${point.workspace}: ${point.root}\nTarget: ${point.commitId}\n${diff}\nCreate a new change? Current files will remain in @-.`;
+		const message = `${point.workspace}: ${point.root}\nTarget: ${point.commitId}${label ? ` (${label})` : ""}\n${diff}\nCreate a new change? Current files will remain in @-.`;
 		const yes = "Yes, restore files";
 		const choice = await ctx.ui.select(`Restore JJ files?\n${message}`, ["No, keep current files", yes]);
 		if (choice !== yes) return;
