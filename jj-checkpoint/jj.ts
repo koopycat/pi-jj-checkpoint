@@ -19,10 +19,13 @@ export class Jj {
 	constructor(
 		private readonly pi: ExtensionAPI,
 		private readonly cwd: string,
+		private readonly signal?: AbortSignal,
 	) {}
 
 	private async run(command: string, args: string[]) {
-		const result = await this.pi.exec(command, args, { cwd: this.cwd, timeout: 30000 });
+		this.signal?.throwIfAborted();
+		const result = await this.pi.exec(command, args, { cwd: this.cwd, timeout: 30000, signal: this.signal });
+		this.signal?.throwIfAborted();
 		if (result.code !== 0 || result.killed || ("truncated" in result && result.truncated)) {
 			throw new Error(`${command} (${result.code}): ${result.stderr.trim() || "command failed"}`);
 		}
@@ -84,10 +87,24 @@ export class Jj {
 		}
 	}
 
-	async diff(from: Snapshot, to: Snapshot) {
+	private async diffArgs(from: Snapshot, to: Snapshot) {
 		await this.validate(from);
 		await this.validate(to);
-		return this.jj(read, "diff", "--git", "--from", revision(from.commitId), "--to", revision(to.commitId));
+		return [read, "diff", "--git", "--from", revision(from.commitId), "--to", revision(to.commitId)];
+	}
+
+	async diff(from: Snapshot, to: Snapshot) {
+		return this.jj(...(await this.diffArgs(from, to)));
+	}
+
+	async diffPreview(from: Snapshot, to: Snapshot) {
+		const args = await this.diffArgs(from, to);
+		const options = { cwd: this.cwd, timeout: 30000, signal: this.signal, maxBuffer: 128 * 1024 };
+		const result = await this.pi.exec("jj", ["--color=never", "--no-pager", ...args], options);
+		this.signal?.throwIfAborted();
+		if ("truncated" in result && result.truncated && result.stdout) return { text: result.stdout, partial: true };
+		if (result.code !== 0 || result.killed) throw new Error("Diff failed");
+		return { text: result.stdout, partial: false };
 	}
 
 	async restore(point: Snapshot, ctx: ExtensionContext) {

@@ -5,6 +5,7 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 
 import { checkpointEntries, customType, history } from "./history.js";
 import { Jj } from "./jj.js";
+import { registerTools, toolNames } from "./tools.js";
 
 import type { Checkpoint } from "./types.js";
 
@@ -33,6 +34,7 @@ function describe(point: Checkpoint, sm: ExtensionContext["sessionManager"]) {
 
 export default function checkpoint(pi: ExtensionAPI) {
 	let active = false;
+	registerTools(pi, describe);
 	async function run(ctx: ExtensionContext, action: (jj: Jj) => Promise<void>) {
 		try {
 			await action(new Jj(pi, ctx.cwd));
@@ -53,6 +55,10 @@ export default function checkpoint(pi: ExtensionAPI) {
 			await new Jj(pi, ctx.cwd).workspace();
 			active = true;
 		} catch (error) {
+			// Register before profiles select tools. Never activate anything on startup.
+			const selected = pi.getActiveTools();
+			if (selected.some((name) => toolNames.has(name)))
+				pi.setActiveTools(selected.filter((name) => !toolNames.has(name)));
 			if (branch(ctx).length && ctx.hasUI) ctx.ui.notify(String(error), "warning");
 			return;
 		}

@@ -5,7 +5,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
 export const customType = "jj-checkpoint";
 
-function valid(value: unknown): value is Checkpoint {
+export function valid(value: unknown): value is Checkpoint {
 	const p = value as Partial<Checkpoint> | null;
 	return (
 		p?.version === 2 &&
