@@ -1,6 +1,37 @@
 # pi-jj-checkpoint guide
 
-[Install the extension and compare your first two checkpoints](../README.md#install)
+[Install the extension](../README.md#install) · [See an automatic checkpoint](../README.md#see-your-first-automatic-checkpoint)
+
+## Compare your first two checkpoints
+
+This manual demo works without a model login or an existing project. It uses a temporary workspace so you can try a restore without touching your own files. The example was tested with Pi 1.10.0, JJ 0.41 and Git 2.54.
+
+After installing the extension, run this in your shell to create a file and print its path:
+
+```sh
+cd "$(mktemp -d)" && jj git init demo && cd demo &&
+  printf 'timeout = 5\n' > service.toml && echo "$PWD/service.toml"
+```
+
+1. Open the file in your editor. In the terminal where you ran the command, start `pi`.
+2. In Pi, run `/jj-checkpoint Before tuning`. Pi doesn't show a confirmation when the save succeeds.
+3. Leave Pi open. In your editor, change `timeout = 5` to `timeout = 30` and save the file.
+4. In Pi, run `/jj-checkpoint Longer timeout`, then `/jj-diff`.
+5. Choose **Before tuning** under **Diff from** and **Longer timeout** under **Diff to**.
+
+![Pi's Diff to menu with Longer timeout selected below Before tuning](compare-checkpoints.png)
+
+The patch shows the change between the two checkpoints. The file still contains `timeout = 30`.
+
+```diff
+--- a/service.toml
++++ b/service.toml
+@@ -1,1 +1,1 @@
+-timeout = 5
++timeout = 30
+```
+
+To try a restore in this demo, run `/jj-restore` and select **Before tuning**. Check that the preview lists only `service.toml`. If you choose **Yes, restore files**, the file on disk should contain `timeout = 5` again. The parent change (`@-`) still holds the version with `timeout = 30`. See [Restoring files](#restoring-files) for what happens in a larger workspace.
 
 ## Commands
 

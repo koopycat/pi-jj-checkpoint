@@ -1,60 +1,53 @@
 # pi-jj-checkpoint
 
-`pi-jj-checkpoint` saves Jujutsu (JJ) snapshots as you work in Pi. Each branch of the conversation has its own checkpoint history, so you can restore an earlier version of the code without rewinding the chat.
+**Restore the version that passed your tests without rewinding the chat.**
 
-Suppose you raised a timeout from 5 to 30 and the problem got worse. Even if you've edited the file since then, you can still see the original change. Run `/jj-diff` in Pi and pick the checkpoints just before and after the edit.
+This Pi extension automatically saves a Jujutsu (JJ) checkpoint after each turn that changes tracked files. When the assistant runs a [supported check](docs/guide.md#passing-checks) and it passes, Pi can mark the exact revision in that conversation branch.
 
-![Pi's Diff to menu with Longer timeout selected below Before tuning](docs/compare-checkpoints.png)
+In this demo, all three tests passed after a refactor. The next edit stopped admins from editing other users' documents. Pi recorded both edits and the passing test run automatically.
 
-```diff
---- a/service.toml
-+++ b/service.toml
-@@ -1,1 +1,1 @@
--timeout = 5
-+timeout = 30
-```
+![Pi's /jj-diff picker with Passed: pnpm test selected between two edits. The passing check and the first edit share the same revision.](docs/passing-checkpoint.png)
 
-To go back, run `/jj-restore` and select **Before tuning**. Check the preview first: restoring affects **all tracked files**, not just `service.toml`. If you confirm, Pi restores the snapshot into a new JJ change. Your previous work stays in the parent (`@-`), and the discussion about the timeout stays in the chat.
+In `/jj-diff`, compare rows **3** and **4** to see what changed. To get the tested version back, open `/jj-restore` and pick **Passed: pnpm test**. Review the affected files before you confirm.
+
+Pi restores the **whole tracked tree** into a new JJ change. Your previous work stays in its parent (`@-`), and you can keep talking to Pi about the failing test.
 
 ## Install
 
-You need Pi, Node.js 22.19 or later, and a Git-backed JJ workspace. Both `jj` and `git` must be on your `PATH`, and Git must support `--no-lazy-fetch`. The extension uses `/bin/pwd` to find the workspace. The example below was tested with Pi 1.10.0, JJ 0.41 and Git 2.54.
+You need Pi, Node.js 22.19 or later, and a Git-backed JJ workspace. Put `jj` and `git` (with `--no-lazy-fetch` support) on `PATH`. The extension uses `/bin/pwd` to locate the workspace.
 
 ```sh
 pi install git:github.com/koopycat/pi-jj-checkpoint
 ```
 
-In an existing JJ workspace, start `pi` on a private, conflict-free working-copy tip. Use `/reload` if Pi is already running. The extension stays inactive in Git-only repositories.
+Start `pi` at the workspace root on a private, conflict-free tip, or run `/reload` in an open session. The extension stays inactive in Git-only repositories.
 
-## Compare your first two checkpoints
+## See your first automatic checkpoint
 
-You can try the timeout example without a model login or an existing project. Run this in your shell to create a temporary workspace and print the path to `service.toml`:
+Ask Pi to make a small edit in a project you can experiment with. For example:
 
-```sh
-cd "$(mktemp -d)" && jj git init demo && cd demo &&
-  printf 'timeout = 5\n' > service.toml && echo "$PWD/service.toml"
-```
+> Rename a local variable for clarity in one file. Leave the behavior unchanged and tell me what you renamed.
 
-1. Open the file in your editor. In the terminal where you ran the command, start `pi`.
-2. In Pi, run `/jj-checkpoint Before tuning`. Pi doesn't show a confirmation when the save succeeds.
-3. Leave Pi open. In your editor, change `timeout = 5` to `timeout = 30` and save the file.
-4. Back in Pi, run `/jj-checkpoint Longer timeout`, then `/jj-diff`.
-5. Choose **Before tuning** under **Diff from** and **Longer timeout** under **Diff to**. You'll see the patch above. The file still contains `timeout = 30`.
+Once Pi has edited the file, run `/jj-diff`. In a fresh session, choose **Before prompt** and then the turn that made the edit. You'll see the patch without changing any files.
 
-[Missing commands or checkpoints?](docs/guide.md#troubleshooting)
+[Try the manual demo without a model login](docs/guide.md#compare-your-first-two-checkpoints) · [Troubleshooting](docs/guide.md#troubleshooting)
 
-## Automatic checkpoints
+## Why not just use JJ?
 
-You don't have to name every checkpoint. Pi saves a baseline before a prompt when needed and takes a snapshot after each turn that changes the tracked files. You can use `/jj-diff` to compare two turns, including any edits you made in your editor.
+JJ already knows how to compare and restore revisions. The extension helps when you remember *which conversation or test run* you want, but not the revision ID.
 
-A `Passed: pnpm test` label tells you which version passed that check. The assistant must run `pnpm test` by itself through Pi's built-in Bash tool. The command must succeed and leave the revision and file tree unchanged. The extension never starts a test run itself. [Which checks qualify?](docs/guide.md#passing-checks)
+| What you remember | Where to look in Pi |
+| --- | --- |
+| The turn before the refactor | `/jj-diff` lists checkpoints on the current conversation path. |
+| The last time the tests passed | Look for a `Passed:` label in `/jj-restore`. Only [qualifying runs](docs/guide.md#passing-checks) get a label. |
+| An approach you tried on another branch | Switch conversation branches with `/tree`. If the files differ, Pi can offer to restore them. |
 
-When you switch branches with `/tree`, Pi may ask whether to restore the files from that branch. The default, **No, keep current files**, lets you move through the conversation without changing your code.
+Use JJ directly to restore a single file or keep important work long term. Checkpoints refer to local revisions and don't protect them from garbage collection.
 
-## When to use JJ directly
+## What changes in my workspace?
 
-If you remember where in the conversation the code worked, pick that checkpoint. If you only want `service.toml` back, use JJ directly. Keep important work in JJ history: a checkpoint points to a local revision but doesn't protect it from garbage collection.
+Automatic checkpoints snapshot your working copy, including manual edits. They don't create a new JJ change for every turn. The extension refuses to snapshot edits that would move bookmarks or rebase descendants.
 
-Pi stores checkpoint metadata, including local paths, in the session. The model can use the extension's tools to list checkpoint names and read old diffs, which may contain sensitive edits. The extension doesn't give the model a restore tool. [Review tool access and privacy](docs/guide.md#model-access-and-privacy).
+Restore defaults to **No, keep current files**. The extension never starts tests or makes model calls on its own. It gives the model tools to read checkpoint names and historical diffs, but no restore tool. [How to disable those tools](docs/guide.md#model-access-and-privacy).
 
-[Commands and restore behavior](docs/guide.md#commands) · [Configuration](docs/guide.md#milestones) · [Update or remove](docs/guide.md#update-or-remove) · [Development](docs/guide.md#development)
+[Commands](docs/guide.md#commands) · [Milestones](docs/guide.md#milestones) · [Update or remove](docs/guide.md#update-or-remove) · [Development](docs/guide.md#development)
