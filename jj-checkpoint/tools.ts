@@ -113,13 +113,15 @@ export function registerTools(
 		name: save,
 		label: "Save JJ checkpoint",
 		description: semantic
-			? "Save the current JJ tree as a semantic milestone, or omit purpose for an explicit user-requested manual checkpoint. Use a short non-secret single-line name."
+			? 'Save the current JJ tree. Use purpose="manual" for an explicitly requested snapshot, even if the tree is unchanged. Other purposes mark semantic milestones. Use a short non-secret single-line name.'
 			: "Save the current JJ tree as a named manual checkpoint when explicitly requested by the user.",
 		promptSnippet: semantic
 			? "Save a meaningful JJ milestone or a user-requested checkpoint"
 			: "Save a user-requested named JJ checkpoint",
 		promptGuidelines: [
-			"Use jj_checkpoint_save without purpose only on explicit user request, never as routine backup or via shell commands.",
+			semantic
+				? 'For an explicit user request to save the current state, call jj_checkpoint_save once with purpose="manual", regardless of file changes. Do not substitute a milestone purpose or use shell commands.'
+				: "Use jj_checkpoint_save only on explicit user request, never as routine backup or via shell commands.",
 			...(semantic
 				? [
 					"Call jj_checkpoint_save proactively before a significant architectural refactor (before_refactor) or a different approach (before_alternative). Call it alone and wait before editing.",
@@ -130,7 +132,11 @@ export function registerTools(
 		parameters: Type.Object(
 			{
 				name: Type.String({ minLength: 1, maxLength: 80 }),
-				...(semantic ? { purpose: Type.Optional(Type.Enum(intentPurposes)) } : {}),
+				...(semantic ? {
+					purpose: Type.Optional(Type.Enum(["manual", ...intentPurposes], {
+						description: 'Use "manual" for a user-requested snapshot of the current state, even on an unchanged tree.',
+					})),
+				} : {}),
 			},
 			{ additionalProperties: false },
 		),
@@ -138,14 +144,17 @@ export function registerTools(
 		async execute(_, { name, purpose }, signal, _update, ctx) {
 			if (!validName(name))
 				throw new Error("Use a non-blank single-line name of at most 80 characters without controls.");
-			if (purpose !== undefined && (!semantic || !isIntentPurpose(purpose)))
+			const intent = isIntentPurpose(purpose);
+			if (purpose !== undefined && (!semantic || (purpose !== "manual" && !intent)))
 				throw new Error("Unsupported JJ checkpoint purpose.");
 			try {
 				const snapshot = await new Jj(pi, workspace, ctx.cwd, signal).snapshot();
-				if (purpose !== undefined) {
+				if (intent) {
 					const milestone = { purpose, label: name.trim() };
 					const saved = saveMilestone(pi, ctx, snapshot, milestone);
-					if (!saved) return result("No JJ milestone saved: the tree has not changed from a known starting point.");
+					if (!saved) return result(
+						'No JJ milestone saved: there is no tree change relative to a known starting point. Do not retry with a different name or milestone purpose. If the user explicitly requested a snapshot, use purpose="manual".',
+					);
 					return result(`${saved.created ? "Saved" : "Existing"} JJ checkpoint: ${saved.id} (${milestoneLabel(milestone)})`);
 				}
 				const sm = ctx.sessionManager;

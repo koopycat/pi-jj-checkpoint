@@ -560,7 +560,7 @@ it("fails closed on lookalikes, siblings, wrong backend/cwd, input rewrites, fai
 	expect(r.points()).toHaveLength(6);
 }, 20000);
 
-it("observes actual Pi bash lifecycle with pnpm, dedups across prompts, and rejects failing or tree-changing tests", async () => {
+async function sdkRuntime(tools: string[]) {
 	vi.stubEnv("PI_OFFLINE", "1");
 	vi.stubEnv("GIT_CONFIG_GLOBAL", join(temp, "no-gitconfig"));
 	vi.stubEnv("BASH_ENV", undefined);
@@ -568,6 +568,75 @@ it("observes actual Pi bash lifecycle with pnpm, dedups across prompts, and reje
 	vi.stubEnv("JJ_USER", "Test");
 	vi.stubEnv("JJ_EMAIL", "test@example.org");
 	vi.stubEnv("JJ_CONFIG", "");
+	const agentDir = join(temp, "agent");
+	mkdirSync(agentDir);
+	const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json") });
+	await modelRuntime.setRuntimeApiKey("openai", "fixture-only");
+	const model = new ModelRegistry(modelRuntime).find("openai", "gpt-4o");
+	if (!model) throw new Error("Missing fixture model");
+	const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: "off" });
+	const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, extensionFactories: [checkpoint] });
+	await resourceLoader.reload();
+	const sm = SessionManager.create(cwd, join(temp, "sessions"));
+	const { session } = await createAgentSession({
+		cwd, agentDir, modelRuntime, model, resourceLoader, settingsManager, sessionManager: sm, tools,
+	});
+	async function call(prompt: string, tool: Omit<Extract<Assistant["content"][number], { type: "toolCall" }>, "id">) {
+		const id = `fixture-${sm.getEntries().length}`;
+		let first = true;
+		session.agent.streamFunction = (model) => {
+			const message = { ...assistant(first ? [{ ...tool, id }] : []), model: model.id, provider: model.provider, api: model.api };
+			first = false;
+			// Only the provider stream is synthetic. Pi dispatches the real tools and hooks.
+			return {
+				async *[Symbol.asyncIterator]() { yield { type: "done", message }; },
+				async result() { return message; },
+			} as unknown as Awaited<ReturnType<typeof session.agent.streamFunction>>;
+		};
+		await session.prompt(prompt);
+		const entry = sm.getBranch().findLast((entry) =>
+			entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === id);
+		if (entry?.type !== "message" || entry.message.role !== "toolResult") throw new Error("Missing fixture tool result");
+		return entry.message;
+	}
+	return { session, sm, call };
+}
+
+it("saves explicit manual tool checkpoints through Pi even when implemented is skipped", async () => {
+	const tool = "jj_checkpoint_save";
+	const { session, sm, call } = await sdkRuntime([tool]);
+	try {
+		const save = (prompt: string, args: { name: string; purpose?: string }) =>
+			call(prompt, { type: "toolCall", name: tool, arguments: args });
+		const text = (result: Awaited<ReturnType<typeof save>>) =>
+			result.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
+		const points = () => history(sm.getEntries(), sm.getBranch());
+		const skipped = await save("Mark the implementation", { name: "No file edits", purpose: "implemented" });
+		expect(skipped.isError).toBe(false);
+		expect(text(skipped)).toMatch(/^No JJ milestone/);
+		expect(points().map((point) => point.kind)).toEqual(["baseline"]);
+		const treeId = points()[0]?.treeId;
+
+		const manual = { name: "Stable state", purpose: "manual" };
+		const manualIds = new Set<string>();
+		for (const args of [manual, manual, { name: "Legacy manual" }]) {
+			const result = await save("Save the current state explicitly", args);
+			expect(result.isError, text(result)).toBe(false);
+			const entry = sm.getBranch().findLast((entry) => entry.type === "custom" && entry.customType === "jj-checkpoint");
+			if (!entry) throw new Error("Missing fixture checkpoint");
+			expect(text(result)).toBe(`Saved JJ checkpoint: ${entry.id}`);
+			expect(points().at(-1)).toMatchObject({ kind: "manual", name: args.name, treeId });
+			manualIds.add(entry.id);
+		}
+		expect(manualIds.size).toBe(3);
+		expect(text(skipped)).toContain("Do not retry");
+		expect(text(skipped)).toContain('purpose="manual"');
+	} finally {
+		session.dispose();
+	}
+}, 20000);
+
+it("observes actual Pi bash lifecycle with pnpm, dedups across prompts, and rejects failing or tree-changing tests", async () => {
 	writeFileSync(join(cwd, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
 	writeFileSync(join(cwd, "suite.test.cjs"), `
 const { test } = require('node:test');
@@ -580,37 +649,13 @@ test('fixture', () => {
   else strictEqual(value, 'initial');
 });
 `);
-	const agentDir = join(temp, "agent");
-	mkdirSync(agentDir);
-	const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json") });
-	await modelRuntime.setRuntimeApiKey("openai", "fixture-only");
-	const model = new ModelRegistry(modelRuntime).find("openai", "gpt-4o");
-	if (!model) throw new Error("Missing fixture model");
-	const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: "off" });
-	const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, extensionFactories: [checkpoint] });
-	await resourceLoader.reload();
-	const sm = SessionManager.create(cwd, join(temp, "sessions"));
-	const { session } = await createAgentSession({
-		cwd, agentDir, modelRuntime, model, resourceLoader, settingsManager, sessionManager: sm, tools: ["bash"],
-	});
+	const { session, sm, call } = await sdkRuntime(["bash"]);
 	try {
 		expect(session.getActiveToolNames()).toEqual(["bash"]);
 		expect(session.systemPrompt).not.toContain("jj_checkpoint_save");
 		async function run(command: string, isError: boolean) {
-			const call = { ...bashCall(command), id: `verify-${sm.getEntries().length}` };
-			let first = true;
-			session.agent.streamFunction = (model) => {
-				const message = { ...assistant(first ? [call] : []), model: model.id, provider: model.provider, api: model.api };
-				first = false;
-				// Only the provider stream is synthetic. Pi dispatches the real tools and hooks.
-				return {
-					async *[Symbol.asyncIterator]() { yield { type: "done", message }; },
-					async result() { return message; },
-				} as unknown as Awaited<ReturnType<typeof session.agent.streamFunction>>;
-			};
-			await session.prompt("Run the fixture command");
-			const entries = sm.getBranch().flatMap((entry) => entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : []);
-			expect(entries.at(-1)).toMatchObject({ toolCallId: call.id, isError });
+			const result = await call("Run the fixture command", bashCall(command));
+			expect(result.isError).toBe(isError);
 		}
 		const milestones = () => history(sm.getEntries(), sm.getBranch()).filter((p) => p.kind === "milestone");
 		await run("pnpm test", false);
