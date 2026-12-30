@@ -1,4 +1,4 @@
-import { fullId } from "./jj.js";
+import { fullId } from "./workspace.js";
 
 import type { Checkpoint } from "./types.js";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";

@@ -5,11 +5,11 @@ import { customType, valid } from "./history.js";
 import { Jj } from "./jj.js";
 
 import type { Checkpoint } from "./types.js";
+import type { Workspace } from "./workspace.js";
 
 const list = "jj_checkpoint_list";
 const diff = "jj_checkpoint_diff";
 const save = "jj_checkpoint_save";
-export const toolNames = new Set([list, diff, save]);
 
 function result(text: string) {
 	return { content: [{ type: "text" as const, text }], details: {} };
@@ -28,6 +28,7 @@ async function checkpoints(jj: Jj, ctx: ExtensionContext) {
 
 export function registerTools(
 	pi: ExtensionAPI,
+	workspace: Workspace,
 	describe: (point: Checkpoint, sm: ExtensionContext["sessionManager"]) => string,
 ) {
 	pi.registerTool({
@@ -47,7 +48,7 @@ export function registerTools(
 		executionMode: "sequential",
 		async execute(_, { offset = 0 }, signal, _update, ctx) {
 			try {
-				const points = await checkpoints(new Jj(pi, ctx.cwd, signal), ctx);
+				const points = await checkpoints(new Jj(pi, workspace, ctx.cwd, signal), ctx);
 				const rows = points
 					.reverse()
 					.slice(offset, offset + 30)
@@ -81,7 +82,7 @@ export function registerTools(
 		parameters: Type.Object({ from: Type.String(), to: Type.String() }, { additionalProperties: false }),
 		executionMode: "sequential",
 		async execute(_, { from, to }, signal, _update, ctx) {
-			const jj = new Jj(pi, ctx.cwd, signal);
+			const jj = new Jj(pi, workspace, ctx.cwd, signal);
 			const points = await checkpoints(jj, ctx).catch(() => {
 				throw new Error("Cannot access the JJ workspace.");
 			});
@@ -127,7 +128,7 @@ export function registerTools(
 			)
 				throw new Error("Use a non-blank single-line name of at most 80 characters without controls.");
 			try {
-				const snapshot = await new Jj(pi, ctx.cwd, signal).snapshot();
+				const snapshot = await new Jj(pi, workspace, ctx.cwd, signal).snapshot();
 				const sm = ctx.sessionManager;
 				const entryId = sm.getLeafId();
 				const point: Checkpoint = { version: 2, ...snapshot, kind: "manual", name: name.trim(), entryId };

@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { history } from "./history.js";
 import { Jj } from "./jj.js";
+import { candidateWorkspace, probeWorkspace } from "./workspace.js";
 
 import checkpoint from "./index.js";
 
@@ -23,7 +24,7 @@ const write = (value: string) => {
 const read = () => readFileSync(join(cwd, "code"), "utf8");
 const op = () => jj("--ignore-working-copy", "op", "log", "-n1", "--no-graph", "-T", "id");
 beforeEach(() => {
-	temp = mkdtempSync(join(tmpdir(), "jj-checkpoint-"));
+	temp = realpathSync(mkdtempSync(join(tmpdir(), "jj-checkpoint-")));
 	cwd = join(temp, "repo");
 	execFileSync("jj", ["git", "init", cwd], { cwd: temp, env, stdio: "pipe" });
 	write("initial");
@@ -32,7 +33,7 @@ afterEach(() => {
 	rmSync(temp, { recursive: true, force: true });
 });
 
-function runtime(sm = SessionManager.create(cwd, join(temp, "sessions"))) {
+async function runtime(sm = SessionManager.create(cwd, join(temp, "sessions"))) {
 	const hooks = new Map<string, (event: unknown, ctx: unknown) => Promise<void>>();
 	const commands = new Map<string, (args: string, ctx: unknown) => Promise<void>>();
 	const notify = vi.fn();
@@ -50,23 +51,27 @@ function runtime(sm = SessionManager.create(cwd, join(temp, "sessions"))) {
 		) => Promise<{ content: { text: string }[] }>;
 	};
 	const tools = new Map<string, Tool>();
-	const setActiveTools = vi.fn();
+	const exec = vi.fn((command: string, args: string[], options: { cwd?: string }) => {
+		const result = spawnSync(command, args, { cwd: options.cwd ?? cwd, env, encoding: "utf8" });
+		return Promise.resolve({ ...result, code: result.status });
+	});
 	const pi = {
 		registerTool: (tool: Tool) => tools.set(tool.name, tool),
-		getActiveTools: () => ["read", "jj_checkpoint_diff"],
-		setActiveTools,
 		on: hooks.set.bind(hooks),
 		registerCommand: (key: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) =>
 			commands.set(key, command.handler),
 		appendEntry: (type: string, data: unknown) => {
 			sm.appendCustomEntry(type, data);
 		},
-		exec(command: string, args: string[], options: { cwd: string }) {
-			const result = spawnSync(command, args, { ...options, env, encoding: "utf8" });
-			return Promise.resolve({ ...result, code: result.status });
-		},
+		exec,
 	} as unknown as ExtensionAPI;
-	checkpoint(pi);
+	await checkpoint(pi);
+	const adapter = async () => {
+		const candidate = await candidateWorkspace(cwd);
+		const workspace = candidate && (await probeWorkspace(pi, candidate));
+		if (!workspace) throw new Error("Expected a JJ workspace in this test");
+		return new Jj(pi, workspace, cwd);
+	};
 	function emit(type: string, event: unknown = {}) {
 		const handler = hooks.get(type);
 		if (!handler) throw new Error(type);
@@ -112,7 +117,9 @@ function runtime(sm = SessionManager.create(cwd, join(temp, "sessions"))) {
 	return {
 		sm,
 		pi,
-		setActiveTools,
+		exec,
+		hooks,
+		commands,
 		tools,
 		async call(name: string, args = {}) {
 			const tool = tools.get(`jj_checkpoint_${name}`);
@@ -126,14 +133,15 @@ function runtime(sm = SessionManager.create(cwd, join(temp, "sessions"))) {
 		notify,
 		select,
 		ctx,
-		adapter: new Jj(pi, cwd),
+		adapter,
 		points: () => history(sm.getEntries(), sm.getBranch()),
 	};
 }
 
 it("preserves manual edits as parent and never touches a second workspace or its bookmark", async () => {
-	const r = runtime();
-	const target = await r.adapter.snapshot();
+	const r = await runtime();
+	const adapter = await r.adapter();
+	const target = await adapter.snapshot();
 	jj("workspace", "add", "--name", "other", join(temp, "other"));
 	jj("bookmark", "create", "external", "-r", "other@");
 	const external = () =>
@@ -143,39 +151,40 @@ it("preserves manual edits as parent and never touches a second workspace or its
 	write("manual");
 	const context = r.ctx as unknown as ExtensionContext;
 	const previous = op();
-	await r.adapter.restore(target, context);
+	await adapter.restore(target, context);
 	expect(op()).toBe(previous);
 	expect(read()).toBe("manual");
 	expect(r.select.mock.calls[0]?.[0]).toContain("code");
 	expect(r.select.mock.calls[0]?.[1]).toEqual(["No, keep current files", "Yes, restore files"]);
 	r.select.mockResolvedValue("Yes, restore files");
-	await r.adapter.restore(target, context);
+	await adapter.restore(target, context);
 	expect(read()).toBe("initial");
 	expect(jj("file", "show", "-r", "@-", "code")).toBe("manual");
 	expect(external()).toBe(before);
 }, 20000);
 
 it("fails closed on drift, missing revision, wrong workspace or no UI", async () => {
-	const r = runtime();
-	const target = await r.adapter.snapshot();
+	const r = await runtime();
+	const adapter = await r.adapter();
+	const target = await adapter.snapshot();
 	write("manual");
 	const ctx = r.ctx as unknown as ExtensionContext;
-	await r.adapter.restore(target, { ...ctx, hasUI: false });
-	await expect(r.adapter.restore({ ...target, workspace: "other" }, ctx)).rejects.toThrow(/workspace/);
-	await expect(r.adapter.restore({ ...target, commitId: "a".repeat(40) }, ctx)).rejects.toThrow();
+	await adapter.restore(target, { ...ctx, hasUI: false });
+	await expect(adapter.restore({ ...target, workspace: "other" }, ctx)).rejects.toThrow(/workspace/);
+	await expect(adapter.restore({ ...target, commitId: "a".repeat(40) }, ctx)).rejects.toThrow();
 	expect(r.select).not.toHaveBeenCalled();
 	r.select.mockImplementation(async () => {
 		write("during dialog");
 		return "Yes, restore files";
 	});
 	const before = op();
-	await expect(r.adapter.restore(target, ctx)).rejects.toThrow(/changed/);
+	await expect(adapter.restore(target, ctx)).rejects.toThrow(/changed/);
 	expect(read()).toBe("during dialog");
 	expect(op()).toBe(before);
 }, 20000);
 
 it("records exact turns, not reads or descriptions, and diffs saved trees after resume", async () => {
-	const r = runtime();
+	const r = await runtime();
 	r.sm.appendCustomEntry("jj-checkpoint", { entryId: "old", opId: "legacy" });
 	r.sm.appendCustomEntry("jj-feature", { name: "obsolete" });
 	await r.emit("session_start", { reason: "startup" });
@@ -193,7 +202,7 @@ it("records exact turns, not reads or descriptions, and diffs saved trees after 
 	});
 	expect(jj("log", "-r", "@", "--no-graph", "-T", "description")).toBe("mine");
 	write("later");
-	const resumed = runtime(SessionManager.open(String(r.sm.getSessionFile())));
+	const resumed = await runtime(SessionManager.open(String(r.sm.getSessionFile())));
 	await resumed.emit("session_start", { reason: "resume" });
 	expect(resumed.points()).toEqual(r.points());
 	expect(resumed.select).toHaveBeenCalledOnce();
@@ -212,9 +221,9 @@ it("records exact turns, not reads or descriptions, and diffs saved trees after 
 }, 20000);
 
 it("picks old V2 records by row and restores only on explicit approval", async () => {
-	const r = runtime();
+	const r = await runtime();
 	await r.emit("session_start", { reason: "startup" });
-	const snapshot = await r.adapter.snapshot();
+	const snapshot = await (await r.adapter()).snapshot();
 	const data = { version: 2, ...snapshot, kind: "turn", entryId: "missing", toolResultEntryIds: [] };
 	r.sm.appendCustomEntry("jj-checkpoint", data);
 	const manual = { version: 2, ...snapshot, kind: "manual", entryId: null, name: `saved\n${"x".repeat(100)}` };
@@ -242,7 +251,7 @@ it("picks old V2 records by row and restores only on explicit approval", async (
 }, 20000);
 
 it("waits for successful tree navigation and resolves only the selected ancestry", async () => {
-	const r = runtime();
+	const r = await runtime();
 	await r.emit("session_start", { reason: "startup" });
 	const first = await r.turn("one");
 	const second = await r.turn("two");
@@ -271,7 +280,7 @@ it("waits for successful tree navigation and resolves only the selected ancestry
 }, 20000);
 
 it("follows Pi's copied path before a fork and at a clone, including a terminal assistant", async () => {
-	const r = runtime();
+	const r = await runtime();
 	await r.emit("session_start", { reason: "startup" });
 	const first = await r.turn("one");
 	write("manual");
@@ -282,29 +291,44 @@ it("follows Pi's copied path before a fork and at a clone, including a terminal 
 		[first.messageEntryId, "one"],
 	] as const) {
 		const source = SessionManager.open(previousSessionFile, join(temp, "sessions"));
-		const copy = runtime(SessionManager.open(String(source.createBranchedSession(String(id)))));
+		const copy = await runtime(SessionManager.open(String(source.createBranchedSession(String(id)))));
 		copy.select.mockResolvedValue("Yes, restore files");
 		await copy.emit("session_start", { reason: "fork", previousSessionFile });
 		expect(read()).toBe(expected);
-		expect(copy.points().at(-1)?.treeId).toBe((await copy.adapter.snapshot()).treeId);
+		expect(copy.points().at(-1)?.treeId).toBe((await (await copy.adapter()).snapshot()).treeId);
 	}
 }, 20000);
 
-it("reports failed jj-new outside a workspace instead of claiming success", async () => {
+it("does not register anything or start JJ or Git outside a workspace", async () => {
 	cwd = temp;
-	const r = runtime();
-	await r.emit("session_start", { reason: "startup" });
-	expect(r.setActiveTools).toHaveBeenCalledWith(["read"]);
-	await expect(r.call("save", { name: "outside" })).rejects.toThrow(/failed/);
+	const r = await runtime();
+	expect(r.tools.size).toBe(0);
+	expect(r.commands.size).toBe(0);
+	expect(r.hooks.size).toBe(0);
+	expect(r.exec.mock.calls.map(([command]) => command)).toEqual(["/bin/pwd"]);
+	expect(r.notify).not.toHaveBeenCalled();
+});
+
+it("stops the live runtime if a Git boundary appears or the session cwd changes", async () => {
+	const root = cwd;
+	cwd = join(root, "packages");
+	mkdirSync(cwd);
+	const r = await runtime();
+	const before = op();
+	r.exec.mockClear();
+	mkdirSync(join(cwd, ".git"));
 	await r.command("jj-new");
-	expect(r.notify).toHaveBeenCalledWith(expect.stringContaining("jj ("), "error");
-	expect(r.notify).toHaveBeenCalledOnce();
+	expect(r.notify).toHaveBeenCalledWith(expect.stringContaining("changed; reload Pi"), "error");
+	expect(r.exec).not.toHaveBeenCalled();
+	expect(op()).toBe(before);
+	r.ctx.cwd = root;
+	await expect(r.call("save", { name: "wrong cwd" })).rejects.toThrow(/failed/);
+	expect(r.exec).not.toHaveBeenCalled();
 });
 
 it("returns the appended ID before tool results, lists repeated names and compares historical trees", async () => {
-	const r = runtime();
+	const r = await runtime();
 	await r.emit("session_start");
-	expect(r.setActiveTools).not.toHaveBeenCalled();
 	expect([...r.tools.values()].map((t) => t.executionMode)).toEqual(["sequential", "sequential", "sequential"]);
 	await r.turn("one");
 	const save = async () => {
@@ -321,7 +345,7 @@ it("returns the appended ID before tool results, lists repeated names and compar
 	const to = await save();
 	write("private later");
 	const before = op();
-	const resumed = runtime(SessionManager.open(String(r.sm.getSessionFile())));
+	const resumed = await runtime(SessionManager.open(String(r.sm.getSessionFile())));
 	const text = await resumed.call("list");
 	for (const id of [from, copy, to]) expect(text).toContain(id);
 	expect(text).toContain("Manual: same");
@@ -334,7 +358,7 @@ it("returns the appended ID before tool results, lists repeated names and compar
 }, 20000);
 
 it("excludes sibling turns even on shared messages, foreign workspaces, revisions and invalid records", async () => {
-	const r = runtime();
+	const r = await runtime();
 	await r.emit("session_start");
 	const turn = await r.turn("one");
 	const sibling = r.sm.getLeafId();
@@ -354,7 +378,7 @@ it("excludes sibling turns even on shared messages, foreign workspaces, revision
 }, 20000);
 
 it("bounds list and diff without spilling omitted content", async () => {
-	const r = runtime();
+	const r = await runtime();
 	await r.command("jj-checkpoint", "initial");
 	const from = r.sm.getLeafId();
 	for (let i = 0; i < 32; i++) r.sm.appendCustomEntry("jj-checkpoint", r.points()[0]);
@@ -371,7 +395,7 @@ it("bounds list and diff without spilling omitted content", async () => {
 }, 20000);
 
 it("never reports success on bad names, silent or throwing append, or protected snapshots", async () => {
-	const r = runtime();
+	const r = await runtime();
 	for (const name of [" ", "x\ny", "x\u001b", "x".repeat(81)])
 		await expect(r.call("save", { name })).rejects.toThrow(/name/);
 	const save = () => r.call("save", { name: "test" });
@@ -391,11 +415,11 @@ it("never reports success on bad names, silent or throwing append, or protected 
 }, 20000);
 
 it("does not snapshot through a bookmark or rebase a child", async () => {
-	const r = runtime();
+	const r = await runtime();
 	jj("bookmark", "create", "keep");
 	const before = op();
 	write("edit");
-	await expect(r.adapter.snapshot()).rejects.toThrow(/Protected/);
+	await expect((await r.adapter()).snapshot()).rejects.toThrow(/Protected/);
 	expect(op()).toBe(before);
 	expect(read()).toBe("edit");
 });

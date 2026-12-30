@@ -1,6 +1,10 @@
-# jj-checkpoint V2.2
+# jj-checkpoint V2.3
 
-Use a Git-backed JJ workspace with `git` and `jj` on PATH (tested with JJ 0.41). Start on a private working-copy tip. The extension never initializes a repository.
+Use a Git-backed JJ workspace with `jj` (tested with 0.41) and `git` with `--no-lazy-fetch` on PATH. Start on a private working-copy tip. The extension never initializes a repository.
+
+The extension can be listed in global Pi settings. Its small loader uses POSIX `/bin/pwd -P` in Pi's resource-loader directory, not the Node process directory. This incurs one short process per load and leaves the extension inactive where `/bin/pwd` is unavailable. SDK hosts must give the loader and session the same working directory.
+
+Discovery follows the canonical directory upwards and stops at the nearest `.jj` or `.git` marker. A real `.jj` directory wins over `.git` at the same level; a file or symlink named `.jj` blocks fallback. A second JJ workspace need not have `.git`. Ordinary and Git-only directories run neither `jj` nor `git`. The loader checks a JJ candidate without snapshotting or merging operation heads and verifies the local Git tree without fetching. Unsupported or broken workspaces are silently inactive, with no JJ tools, commands, guidelines, or session hooks. Use `/reload` (or restart) after initializing, removing, or changing the workspace; there is no live re-registration.
 
 Before a prompt, Pi records a baseline if the file tree differs from the active branch's last checkpoint. After each turn, a changed tree gets one checkpoint associated with the persisted assistant and tool-result IDs. Read-only turns and description changes don't create checkpoints. A checkpoint covers the whole JJ tree, including manual edits, not ignored or untracked files outside JJ.
 
@@ -19,7 +23,7 @@ V2 custom entries contain the workspace root and name, full commit and Git tree 
 
 ## Model tools
 
-Pi registers three native tools before session startup so normal tool selection applies. Outside a detected JJ workspace the extension removes only its own tools from the active set. After initializing JJ, restart Pi. Automatic checkpoints need no routine tool calls or extra skill.
+Only in a validated JJ workspace does Pi register the three native tools, before session startup. A plain `--tools read,jj_checkpoint_list` allowlist or `--exclude-tools jj_checkpoint_save` controls model access. `--no-tools` disables all model tools; `--no-builtin-tools` leaves these extension tools available. Use `--exclude-tools` rather than `--tools -name` to suppress a default-active extension tool. Automatic checkpoints need no routine tool calls or extra skill.
 
 - `jj_checkpoint_list({offset?: number})` returns up to 30 entries newest first, with UTC timestamps, kinds and short picker labels. IDs are Pi custom-entry IDs, not row numbers, names or revisions. Repeated names and unchanged trees still get distinct IDs.
 - `jj_checkpoint_diff({from, to})` takes two distinct exact IDs. Both tools use only V2 records physically on the active path in the current workspace, even where navigation can associate a later checkpoint with a shared message. Diff validates both saved revisions and trees, never compares against live files, and returns a preview (400 lines or 16 KiB, controls sanitized). Truncation is marked; use the UI `/jj-diff` for more. No temporary patch file is written.

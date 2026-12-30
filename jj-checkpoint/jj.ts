@@ -1,9 +1,16 @@
-import type { Snapshot } from "./types.js";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	candidateWorkspace,
+	fullId,
+	gitTreeArgs,
+	readOnlyJj,
+	sameCandidate,
+	selectWorkspace,
+	workspaceList,
+} from "./workspace.js";
 
-export function fullId(value: unknown): value is string {
-	return typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
-}
+import type { Snapshot } from "./types.js";
+import type { Workspace } from "./workspace.js";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 function revision(id: string) {
 	if (!fullId(id)) throw new Error("Invalid commit ID");
@@ -18,13 +25,26 @@ const preview = "--no-integrate-operation";
 export class Jj {
 	constructor(
 		private readonly pi: ExtensionAPI,
+		private readonly expected: Workspace,
 		private readonly cwd: string,
 		private readonly signal?: AbortSignal,
 	) {}
 
-	private async run(command: string, args: string[]) {
+	async assertLocation() {
 		this.signal?.throwIfAborted();
-		const result = await this.pi.exec(command, args, { cwd: this.cwd, timeout: 30000, signal: this.signal });
+		if (!sameCandidate(this.expected, await candidateWorkspace(this.cwd))) {
+			throw new Error("JJ workspace or session directory changed; reload Pi");
+		}
+		this.signal?.throwIfAborted();
+	}
+
+	private async run(command: string, args: string[]) {
+		await this.assertLocation();
+		const result = await this.pi.exec(command, args, {
+			cwd: this.expected.root,
+			timeout: 30000,
+			signal: this.signal,
+		});
 		this.signal?.throwIfAborted();
 		if (result.code !== 0 || result.killed || ("truncated" in result && result.truncated)) {
 			throw new Error(`${command} (${result.code}): ${result.stderr.trim() || "command failed"}`);
@@ -32,38 +52,31 @@ export class Jj {
 		return result.stdout.replace(/\n$/, "");
 	}
 
+	private jjArgs(args: string[]) {
+		return ["--color=never", "--no-pager", "-R", this.expected.root, ...args];
+	}
+
 	private jj(...args: string[]) {
-		return this.run("jj", ["--color=never", "--no-pager", ...args]);
+		return this.run("jj", this.jjArgs(args));
 	}
 
 	async workspace() {
-		const output = await this.jj(
-			read,
-			"workspace",
-			"list",
-			"-T",
-			'if(target.current_working_copy(), root ++ "\\n" ++ name ++ "\\n" ++ target.commit_id())',
-		);
-		const [root, workspace, commitId, extra] = output.split("\n");
-		if (!root || !workspace || !fullId(commitId) || extra !== undefined) throw new Error("Ambiguous JJ workspace");
-		return { root, workspace, commitId };
+		const output = await this.jj(...readOnlyJj, ...workspaceList);
+		const state = await selectWorkspace(output, this.expected.root);
+		if (state?.workspace !== this.expected.workspace) throw new Error("Wrong or ambiguous JJ workspace");
+		return state;
 	}
 
 	private async tree(commitId: string) {
-		const dir = await this.jj(read, "git", "root");
-		const id = await this.run("git", [
-			"--no-replace-objects",
-			`--git-dir=${dir}`,
-			"rev-parse",
-			"--verify",
-			`${commitId}^{tree}`,
-		]);
+		const dir = await this.jj(...readOnlyJj, "git", "root");
+		const id = await this.run("git", gitTreeArgs(dir, commitId));
 		if (!fullId(id)) throw new Error("Invalid Git tree ID");
 		return id;
 	}
 
 	private log(mode: string, rev: string) {
-		return this.jj(...(mode ? [mode] : []), "log", "--no-graph", "-r", rev, "-T", "if(!conflict, commit_id)");
+		const flags = mode === read ? readOnlyJj : mode ? [mode] : [];
+		return this.jj(...flags, "log", "--no-graph", "-r", rev, "-T", "if(!conflict, commit_id)");
 	}
 
 	async snapshot(dry = false): Promise<Snapshot> {
@@ -90,7 +103,7 @@ export class Jj {
 	private async diffArgs(from: Snapshot, to: Snapshot) {
 		await this.validate(from);
 		await this.validate(to);
-		return [read, "diff", "--git", "--from", revision(from.commitId), "--to", revision(to.commitId)];
+		return [...readOnlyJj, "diff", "--git", "--from", revision(from.commitId), "--to", revision(to.commitId)];
 	}
 
 	async diff(from: Snapshot, to: Snapshot) {
@@ -99,8 +112,9 @@ export class Jj {
 
 	async diffPreview(from: Snapshot, to: Snapshot) {
 		const args = await this.diffArgs(from, to);
-		const options = { cwd: this.cwd, timeout: 30000, signal: this.signal, maxBuffer: 128 * 1024 };
-		const result = await this.pi.exec("jj", ["--color=never", "--no-pager", ...args], options);
+		await this.assertLocation();
+		const options = { cwd: this.expected.root, timeout: 30000, signal: this.signal, maxBuffer: 128 * 1024 };
+		const result = await this.pi.exec("jj", this.jjArgs(args), options);
 		this.signal?.throwIfAborted();
 		if ("truncated" in result && result.truncated && result.stdout) return { text: result.stdout, partial: true };
 		if (result.code !== 0 || result.killed) throw new Error("Diff failed");
@@ -154,7 +168,7 @@ export class Jj {
 	}
 
 	async newChange() {
-		await this.snapshot();
-		await this.jj("new");
+		const current = await this.snapshot();
+		await this.jj("new", `@ & ${revision(current.commitId)}`);
 	}
 }
