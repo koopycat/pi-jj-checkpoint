@@ -1,8 +1,30 @@
-# jj-checkpoint V2.3
+# pi-jj-checkpoint
 
-Use a Git-backed JJ workspace with `jj` (tested with 0.41) and `git` with `--no-lazy-fetch` on PATH. Start on a private working-copy tip. The extension never initializes a repository.
+A Pi extension that checkpoints the file tree of a Jujutsu (JJ) workspace alongside the active conversation branch. Compare saved trees or restore one without rewinding the conversation.
 
-The extension can be listed in global Pi settings. Its small loader uses POSIX `/bin/pwd -P` in Pi's resource-loader directory, not the Node process directory. This incurs one short process per load and leaves the extension inactive where `/bin/pwd` is unavailable. SDK hosts must give the loader and session the same working directory.
+## Install from a local checkout
+
+Requires Pi (development checks use `@earendil-works/pi-coding-agent` 1.10.0), Node.js 22.19.0 or newer, and a Git-backed JJ workspace. Put `jj` (tested with 0.41) and `git` with `--no-lazy-fetch` support on `PATH`. Start on a private working-copy tip. The extension never initializes a repository.
+
+Pass the absolute path to the checkout root, not to the `jj-checkpoint/` subdirectory:
+
+```sh
+pi install /path/to/pi-jj-checkpoint
+```
+
+This registers the local package without copying it. To register it only for one project, run the command with `--local` from that project; Pi loads it only after project trust is granted. Restart Pi or run `/reload` in the JJ workspace. If you already load this extension from another location, remove the old declaration to avoid duplicate tools and commands.
+
+To try the package without saving it in Pi settings, run this from the target JJ workspace:
+
+```sh
+pi -e /path/to/pi-jj-checkpoint
+```
+
+Pi loads `./jj-checkpoint/index.ts` directly from the package manifest and supplies all runtime imports. No build or `pnpm install` is needed to use it in Pi.
+
+## How it works
+
+The small loader uses POSIX `/bin/pwd -P` in Pi's resource-loader directory, not the Node process directory. This incurs one short process per load and leaves the extension inactive where `/bin/pwd` is unavailable. SDK hosts must give the loader and session the same working directory.
 
 Discovery follows the canonical directory upwards and stops at the nearest `.jj` or `.git` marker. A real `.jj` directory wins over `.git` at the same level; a file or symlink named `.jj` blocks fallback. A second JJ workspace need not have `.git`. Ordinary and Git-only directories run neither `jj` nor `git`. The loader checks a JJ candidate without snapshotting or merging operation heads and verifies the local Git tree without fetching. Unsupported or broken workspaces are silently inactive, with no JJ tools, commands, guidelines, or session hooks. Use `/reload` (or restart) after initializing, removing, or changing the workspace; there is no live re-registration.
 
@@ -23,7 +45,7 @@ V2 custom entries contain the workspace root and name, full commit and Git tree 
 
 ## Model tools
 
-Only in a validated JJ workspace does Pi register the three native tools, before session startup. A plain `--tools read,jj_checkpoint_list` allowlist or `--exclude-tools jj_checkpoint_save` controls model access. `--no-tools` disables all model tools; `--no-builtin-tools` leaves these extension tools available. Use `--exclude-tools` rather than `--tools -name` to suppress a default-active extension tool. Automatic checkpoints need no routine tool calls or extra skill.
+Only in a validated JJ workspace does Pi register the three native tools, before session startup. A plain `--tools read,jj_checkpoint_list` allowlist or `--exclude-tools jj_checkpoint_save` controls model access. `--no-tools` disables all model tools; `--no-builtin-tools` leaves these extension tools available. Automatic checkpoints need no routine tool calls or extra skill.
 
 - `jj_checkpoint_list({offset?: number})` returns up to 30 entries newest first, with UTC timestamps, kinds and short picker labels. IDs are Pi custom-entry IDs, not row numbers, names or revisions. Repeated names and unchanged trees still get distinct IDs.
 - `jj_checkpoint_diff({from, to})` takes two distinct exact IDs. Both tools use only V2 records physically on the active path in the current workspace, even where navigation can associate a later checkpoint with a shared message. Diff validates both saved revisions and trees, never compares against live files, and returns a preview (400 lines or 16 KiB, controls sanitized). Truncation is marked; use the UI `/jj-diff` for more. No temporary patch file is written.
@@ -31,4 +53,15 @@ Only in a validated JJ workspace does Pi register the three native tools, before
 
 Manual names and patch contents (including historical secrets and manual edits) can reach the model and session exports. Disable the relevant tools for sensitive workspaces. There is no model restore tool or shell fallback. Only the user should run `/jj-restore`; it replaces the whole tracked tree, not selected files, without rewinding the conversation.
 
-Run `pnpm test --run jj-checkpoint` for temporary JJ repository and Pi SessionManager tests.
+## Development
+
+From the checkout root, use the pnpm version pinned in `package.json`:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm lint
+pnpm typecheck
+pnpm test
+```
+
+`pnpm test` runs all 23 Vitest tests. They use Pi's `SessionManager` and real `jj` and `git` in temporary repositories. No Pi package installation, model credentials, or network access are needed to run the tests after installing the dev dependencies.

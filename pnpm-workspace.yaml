@@ -1,0 +1,5 @@
+allowBuilds:
+  # Allows Vite's bundler to validate its platform binary.
+  esbuild: true
+  # Only checks dependency version notation; no build output is needed.
+  protobufjs: false
